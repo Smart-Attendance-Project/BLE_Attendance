@@ -1115,14 +1115,17 @@ class _TeacherPageState extends State<TeacherPage>
                               color: Colors.orange,
                             ),
                             const SizedBox(width: 8),
-                            Text(
-                              formatStudentLabel(
-                                t.studentId,
-                                _studentNames[t.studentId],
-                              ),
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13,
+                            Flexible(
+                              child: Text(
+                                formatStudentLabel(
+                                  t.studentId,
+                                  _studentNames[t.studentId],
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13,
+                                ),
                               ),
                             ),
                           ],
@@ -1837,7 +1840,8 @@ class _TeacherPageState extends State<TeacherPage>
                                   .map((t) => t.studentId),
                               serverVerified: _verifiedStudents,
                               summaryTotalStudents:
-                                  _summary?['total_students'] as int?,
+                                  (_summary?['total_students'] as num?)
+                                      ?.toInt(),
                               localRosterCount: _studentNames.length,
                               detectedCount: _studentTallies.length,
                             );
@@ -1988,14 +1992,17 @@ class _TeacherPageState extends State<TeacherPage>
                                     children: [
                                       Row(
                                         children: [
-                                          Text(
-                                            formatStudentLabel(
-                                              s.studentId,
-                                              _studentNames[s.studentId],
-                                            ),
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.w700,
-                                              fontSize: 14,
+                                          Flexible(
+                                            child: Text(
+                                              formatStudentLabel(
+                                                s.studentId,
+                                                _studentNames[s.studentId],
+                                              ),
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w700,
+                                                fontSize: 14,
+                                              ),
                                             ),
                                           ),
                                           // Status badge when finalization is open
