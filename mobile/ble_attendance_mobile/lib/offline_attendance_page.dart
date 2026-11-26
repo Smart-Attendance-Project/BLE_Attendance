@@ -3,6 +3,20 @@ import 'package:flutter/material.dart';
 
 enum AttendanceFilter { all, present, absent }
 
+/// Returns [rawName] trimmed when it represents a real student name, or `null`
+/// when empty, equal to [studentId], or a synthetic `"Student <id>"` placeholder.
+String? sanitizeStudentName(String studentId, String? rawName) {
+  final trimmed = rawName?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final normalizedId = studentId.trim().toLowerCase();
+  final normalizedName = trimmed.toLowerCase();
+  if (normalizedName == normalizedId ||
+      normalizedName == 'student $normalizedId') {
+    return null;
+  }
+  return trimmed;
+}
+
 /// Page displaying detailed student records for an offline session with
 /// filtering (All, Present, Absent).
 class OfflineAttendanceDetailsPage extends StatefulWidget {
@@ -226,7 +240,10 @@ class _OfflineAttendanceDetailsPageState
                       final s = filtered[index];
                       final studentId =
                           (s['student_id'] ?? s['id'] ?? '').toString();
-                      final studentName = s['student_name']?.toString();
+                      final studentName = sanitizeStudentName(
+                        studentId,
+                        s['student_name']?.toString(),
+                      );
                       final isPresent = s['is_present'] == true;
                       final hits = s['hits'] ?? 0;
                       final total = s['total'] ?? 0;
@@ -275,9 +292,7 @@ class _OfflineAttendanceDetailsPageState
                                         fontSize: 14,
                                       ),
                                     ),
-                                    if (studentName != null &&
-                                        studentName.isNotEmpty &&
-                                        studentName != studentId)
+                                    if (studentName != null)
                                       Text(
                                         studentName,
                                         style: TextStyle(

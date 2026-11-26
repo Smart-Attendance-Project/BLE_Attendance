@@ -765,8 +765,8 @@ class _TeacherPageState extends State<TeacherPage>
     final padLen = matchStart.group(2)!.length;
     final Map<String, String> roster = {};
     for (int i = startNum; i <= endNum; i++) {
-      final id = '$prefixStart' + i.toString().padLeft(padLen, '0');
-      roster[id] = 'Student ' + id;
+      final id = '$prefixStart${i.toString().padLeft(padLen, '0')}';
+      roster[id] = id;
     }
     return roster;
   }
@@ -1105,7 +1105,6 @@ class _TeacherPageState extends State<TeacherPage>
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: unverifiedPresent.map((t) {
-                      final name = _studentNames[t.studentId];
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 3),
                         child: Row(
@@ -1117,7 +1116,10 @@ class _TeacherPageState extends State<TeacherPage>
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              '${t.studentId}${name != null ? ' • $name' : ''}',
+                              formatStudentLabel(
+                                t.studentId,
+                                _studentNames[t.studentId],
+                              ),
                               style: const TextStyle(
                                 fontWeight: FontWeight.w600,
                                 fontSize: 13,
@@ -1209,7 +1211,12 @@ class _TeacherPageState extends State<TeacherPage>
           .map(
             (t) => {
               'student_id': t.studentId,
-              'student_name': _studentNames[t.studentId] ?? t.studentId,
+              'student_name':
+                  sanitizeStudentName(
+                    t.studentId,
+                    _studentNames[t.studentId],
+                  ) ??
+                  t.studentId,
               'is_present':
                   t.hits > 0 &&
                   _globalTotalHits > 0 &&
@@ -1227,7 +1234,8 @@ class _TeacherPageState extends State<TeacherPage>
         if (!talliedIds.contains(entry.key)) {
           decisions.add({
             'student_id': entry.key,
-            'student_name': entry.value,
+            'student_name':
+                sanitizeStudentName(entry.key, entry.value) ?? entry.key,
             'is_present': false,
             'hits': 0,
             'total': _globalTotalHits,
@@ -1396,7 +1404,9 @@ class _TeacherPageState extends State<TeacherPage>
         }
       }
       setState(() {
-        _studentNames = names;
+        if (names.isNotEmpty) {
+          _studentNames = names;
+        }
         _verifiedStudents = verified;
         _summary = summary;
       });
@@ -1819,25 +1829,41 @@ class _TeacherPageState extends State<TeacherPage>
                           ),
                         ),
                         const SizedBox(width: 8),
-                        if (_summary != null)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withAlpha(50),
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: Text(
-                              '${_summary!['present_students']}/${_summary!['total_students']} present',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
+                        Builder(
+                          builder: (_) {
+                            final liveCounts = computeLiveAttendanceCounts(
+                              bleVerifiedIds: _studentTallies.values
+                                  .where((t) => t.biometricVerified)
+                                  .map((t) => t.studentId),
+                              serverVerified: _verifiedStudents,
+                              summaryTotalStudents:
+                                  _summary?['total_students'] as int?,
+                              localRosterCount: _studentNames.length,
+                              detectedCount: _studentTallies.length,
+                            );
+                            if (_summary == null && liveCounts.total == 0) {
+                              return const SizedBox.shrink();
+                            }
+                            return Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
                               ),
-                            ),
-                          ),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withAlpha(50),
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: Text(
+                                '${liveCounts.present}/${liveCounts.total} present',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                       ],
                     ),
                     const SizedBox(height: 10),
@@ -1963,7 +1989,10 @@ class _TeacherPageState extends State<TeacherPage>
                                       Row(
                                         children: [
                                           Text(
-                                            '${s.studentId}${_studentNames[s.studentId] != null ? ' • ${_studentNames[s.studentId]}' : ''}',
+                                            formatStudentLabel(
+                                              s.studentId,
+                                              _studentNames[s.studentId],
+                                            ),
                                             style: const TextStyle(
                                               fontWeight: FontWeight.w700,
                                               fontSize: 14,
@@ -3489,3 +3518,35 @@ String normalizeBaseUrl(String input, {bool isRelease = kReleaseMode}) {
 }
 
 String _normalizeBaseUrl(String input) => normalizeBaseUrl(input);
+
+/// Formats a student display label as `"<id> • <name>"` only when a real name
+/// is available; otherwise returns just [studentId].
+String formatStudentLabel(String studentId, String? rawName) {
+  final name = sanitizeStudentName(studentId, rawName);
+  return name != null ? '$studentId • $name' : studentId;
+}
+
+/// Computes live `(present, total)` counts for the Teacher Dashboard header.
+///
+/// Only students who have completed face verification (either reported via the
+/// BLE `|V` flag in [bleVerifiedIds] or synced from the server summary in
+/// [serverVerified]) are counted as present.
+({int present, int total}) computeLiveAttendanceCounts({
+  required Iterable<String> bleVerifiedIds,
+  required Map<String, bool> serverVerified,
+  required int? summaryTotalStudents,
+  required int localRosterCount,
+  required int detectedCount,
+}) {
+  final verifiedIds = <String>{
+    ...bleVerifiedIds,
+    for (final entry in serverVerified.entries)
+      if (entry.value) entry.key,
+  };
+  final present = verifiedIds.length;
+  final baseTotal = (summaryTotalStudents != null && summaryTotalStudents > 0)
+      ? summaryTotalStudents
+      : (localRosterCount > 0 ? localRosterCount : detectedCount);
+  final total = baseTotal < present ? present : baseTotal;
+  return (present: present, total: total);
+}
