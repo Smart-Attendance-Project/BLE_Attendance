@@ -1,20 +1,23 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import HTTPException
 
 from app.main import (
     _build_summary,
+    _now_ist,
     register_face,
     re_register_face,
     _session_out,
     _student_is_in_session,
     batch_submit_attendance,
+    end_session,
     get_active_session,
     login,
     start_session,
     submit_detection_batch,
     teacher_today_schedule,
+    teacher_today_slots_mobile,
 )
 from app.models import Attendance, Detection, ScheduleSlot, Session as LectureSession
 from app.schemas import BatchDetectionIn, LoginRequest, SessionCreateRequest
@@ -483,3 +486,92 @@ def test_recent_active_session_is_returned_normally(world, db):
     res = get_active_session(db=db, current_user=world["in_range"])
     assert res.id == session.id
     assert res.is_active is True
+
+
+def test_batch_submit_persists_verified_flag_and_defaults_false(world, db):
+    session = make_session(db, world["lecture_assignment"], session_id="batch-verify-1")
+    payload = [
+        {"student_id": world["in_range"].student_id, "is_present": True, "verified": True},
+        {"student_id": world["batch_a_student"].student_id, "is_present": True},  # legacy payload without verified
+        {"student_id": world["batch_b_student"].student_id, "is_present": False, "verified": False},
+    ]
+    res = batch_submit_attendance(session.id, payload, db=db, teacher=world["teacher"])
+    assert "attendance records saved" in res["message"]
+
+    att_verified = db.query(Attendance).filter_by(
+        session_id=session.id, student_user_id=world["in_range"].id
+    ).first()
+    att_legacy = db.query(Attendance).filter_by(
+        session_id=session.id, student_user_id=world["batch_a_student"].id
+    ).first()
+    att_absent = db.query(Attendance).filter_by(
+        session_id=session.id, student_user_id=world["batch_b_student"].id
+    ).first()
+
+    assert att_verified is not None and att_verified.is_present is True and att_verified.biometric_verified is True
+    assert att_legacy is not None and att_legacy.is_present is True and att_legacy.biometric_verified is False
+    assert att_absent is not None and att_absent.is_present is False and att_absent.biometric_verified is False
+
+
+def test_start_and_end_session_preserve_offline_timestamps(world, db):
+    custom_start = datetime(2026, 11, 4, 4, 30, 0, tzinfo=timezone.utc)
+    custom_end = datetime(2026, 11, 4, 5, 25, 0, tzinfo=timezone.utc)
+
+    created = start_session(
+        SessionCreateRequest(
+            subject="Distributed Systems",
+            assignment_id=world["lecture_assignment"].id,
+            starts_at=custom_start,
+        ),
+        db=db,
+        teacher=world["teacher"],
+    )
+    assert created.starts_at == custom_start.replace(tzinfo=None)
+
+    ended = end_session(
+        created.id,
+        ends_at=custom_end,
+        db=db,
+        teacher=world["teacher"],
+    )
+    assert ended.is_active is False
+    assert ended.ends_at == custom_end.replace(tzinfo=None)
+
+
+def test_mobile_today_slots_includes_batch_scoped_roster(world, db):
+    today_ist = _now_ist().weekday()
+    db.add_all([
+        ScheduleSlot(
+            assignment_id=world["lecture_assignment"].id,
+            semester_id=world["semester"].id,
+            day_of_week=today_ist,
+            time_start="10:00",
+            time_end="11:00",
+            room="LH-1",
+        ),
+        ScheduleSlot(
+            assignment_id=world["batch_assignment"].id,
+            semester_id=world["semester"].id,
+            day_of_week=today_ist,
+            time_start="11:00",
+            time_end="13:00",
+            room="LAB-1",
+        ),
+    ])
+    db.commit()
+
+    slots = teacher_today_slots_mobile(db=db, teacher=world["teacher"])
+    assert len(slots) == 2
+
+    lecture_slot = slots[0]
+    batch_slot = slots[1]
+
+    lecture_ids = {s["student_id"] for s in lecture_slot["roster"]}
+    batch_ids = {s["student_id"] for s in batch_slot["roster"]}
+
+    assert world["in_range"].student_id in lecture_ids
+    assert world["batch_a_student"].student_id in lecture_ids
+    assert world["batch_b_student"].student_id in lecture_ids
+    assert world["other_division_student"].student_id not in lecture_ids
+
+    assert batch_ids == {world["batch_a_student"].student_id}

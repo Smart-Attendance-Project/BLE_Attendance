@@ -67,6 +67,74 @@ void main() {
       expect(find.widgetWithText(OutlinedButton, 'Show'), findsOneWidget);
       expect(find.widgetWithText(FilledButton, 'Upload'), findsOneWidget);
     });
+
+    testWidgets('removes uploaded session card and keeps failed uploads',
+        (tester) async {
+      final secondSession = Map<String, dynamic>.from(sampleSession)
+        ..['sessionId'] = 'offline-second'
+        ..['subject'] = 'Operating Systems';
+
+      var shouldFail = false;
+      final uploadedIds = <String>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineAttendanceListPage(
+            sessions: [sampleSession, secondSession],
+            onUpload: (session) async {
+              if (shouldFail) {
+                throw Exception('Network unreachable');
+              }
+              uploadedIds.add(session['sessionId'] as String);
+            },
+            onDiscard: (_) async {},
+          ),
+        ),
+      );
+
+      // Upload the first card -> succeeds and removes only the first card
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload').first);
+      await tester.pumpAndSettle();
+
+      expect(uploadedIds, ['offline-1730745600000']);
+      expect(find.text('Database Management'), findsNothing);
+      expect(find.text('Operating Systems'), findsOneWidget);
+
+      // Fail upload on the second card -> card must remain and retry stays enabled
+      shouldFail = true;
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload').first);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Operating Systems'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Upload'), findsOneWidget);
+      expect(find.text('Uploading...'), findsNothing);
+    });
+
+    testWidgets('discards a session card after confirmation', (tester) async {
+      final discardedIds = <String>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineAttendanceListPage(
+            sessions: [sampleSession],
+            onUpload: (_) async {},
+            onDiscard: (id) async {
+              discardedIds.add(id);
+            },
+          ),
+        ),
+      );
+
+      await tester.tap(find.byTooltip('Discard'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Discard offline attendance?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Discard'));
+      await tester.pumpAndSettle();
+
+      expect(discardedIds, ['offline-1730745600000']);
+      expect(find.text('Database Management'), findsNothing);
+    });
   });
 
   group('OfflineAttendanceDetailsPage Widget Tests', () {

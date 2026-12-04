@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:dio/dio.dart';
@@ -465,6 +466,12 @@ class _TeacherPageState extends State<TeacherPage>
   bool _isScanning = false;
   String? _activeSubjectName;
   String? _activeSubjectCode;
+  String? _activeSessionTag;
+  String? _lastSessionTag;
+  DateTime? _sessionStartedAt;
+  List<String> _activeSubjectChunks = const [];
+  int _activeSubjectChunkIndex = 0;
+  int _advertiseTick = 0;
 
   Map<String, dynamic>? _summary;
   Map<String, String> _studentNames = {};
@@ -543,10 +550,13 @@ class _TeacherPageState extends State<TeacherPage>
     // opens where the 30s timer has been ticking but the date has rolled over).
     final today =
         DateTime.now().toIso8601String().substring(0, 10); // "yyyy-MM-dd"
-    if (_lastScheduleFetchDate == today && _todaySlots.isNotEmpty) {
-      // Same day and we already have data — skip unless forced.
-      // The 30s timer still calls this, so we only skip if data is fresh.
-      // But we do allow the first call (empty list) to always go through.
+    if (_lastScheduleFetchDate != null && _lastScheduleFetchDate != today) {
+      if (mounted) {
+        setState(() {
+          _todaySlots = [];
+          _selectedSlot = null;
+        });
+      }
     }
     try {
       final slots = await widget.api.getTodaySlots();
@@ -566,17 +576,28 @@ class _TeacherPageState extends State<TeacherPage>
         key: 'cached_teacher_today_slots',
         value: jsonEncode(slots),
       );
+      await _storage.write(
+        key: 'cached_teacher_today_slots_date',
+        value: today,
+      );
     } catch (_) {
       if (_todaySlots.isEmpty) {
         try {
-          final cachedStr = await _storage.read(key: 'cached_teacher_today_slots');
-          if (cachedStr != null && cachedStr.isNotEmpty) {
-            final decoded = jsonDecode(cachedStr) as List;
-            final cachedSlots = decoded.cast<Map<String, dynamic>>();
-            if (mounted) {
-              setState(() {
-                _todaySlots = cachedSlots;
-              });
+          final cachedDate = await _storage.read(
+            key: 'cached_teacher_today_slots_date',
+          );
+          if (cachedDate == today) {
+            final cachedStr =
+                await _storage.read(key: 'cached_teacher_today_slots');
+            if (cachedStr != null && cachedStr.isNotEmpty) {
+              final decoded = jsonDecode(cachedStr) as List;
+              final cachedSlots = decoded.cast<Map<String, dynamic>>();
+              if (mounted) {
+                setState(() {
+                  _todaySlots = cachedSlots;
+                  _lastScheduleFetchDate = today;
+                });
+              }
             }
           }
         } catch (_) {}
@@ -627,6 +648,7 @@ class _TeacherPageState extends State<TeacherPage>
     required String subject,
     required List<Map<String, dynamic>> decisions,
     required int totalHits,
+    DateTime? startedAt,
   }) async {
     final data = {
       'sessionId': sessionId,
@@ -634,7 +656,8 @@ class _TeacherPageState extends State<TeacherPage>
       'subject': subject,
       'decisions': decisions,
       'totalHits': totalHits,
-      'savedAt': DateTime.now().toIso8601String(),
+      if (startedAt != null) 'startedAt': startedAt.toUtc().toIso8601String(),
+      'savedAt': DateTime.now().toUtc().toIso8601String(),
     };
 
     final current = List<Map<String, dynamic>>.from(_pendingAttendances);
@@ -653,6 +676,36 @@ class _TeacherPageState extends State<TeacherPage>
       setState(() {
         _pendingAttendances = current;
         _pendingAttendance = data;
+      });
+    }
+  }
+
+  Future<void> _replacePendingSessionId({
+    required String oldSessionId,
+    required String newSessionId,
+  }) async {
+    final current = _pendingAttendances
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    for (final item in current) {
+      if (item['sessionId'] == oldSessionId) {
+        item['sessionId'] = newSessionId;
+      }
+    }
+    await _storage.write(
+      key: _kPendingAttendancesKey,
+      value: jsonEncode(current),
+    );
+    if (current.isNotEmpty) {
+      await _storage.write(
+        key: _kPendingAttendanceKey,
+        value: jsonEncode(current.first),
+      );
+    }
+    if (mounted) {
+      setState(() {
+        _pendingAttendances = current;
+        _pendingAttendance = current.isNotEmpty ? current.first : null;
       });
     }
   }
@@ -703,8 +756,15 @@ class _TeacherPageState extends State<TeacherPage>
           final newSession = await widget.api.startSession(
             subject,
             assignmentId: assignmentId,
+            startsAt: session['startedAt']?.toString(),
           );
-          sessionId = newSession['id'] as String;
+          final createdId = newSession['id'] as String;
+          await _replacePendingSessionId(
+            oldSessionId: sessionId,
+            newSessionId: createdId,
+          );
+          session['sessionId'] = createdId;
+          sessionId = createdId;
         } else {
           throw Exception('Missing assignment ID to create server session.');
         }
@@ -714,12 +774,15 @@ class _TeacherPageState extends State<TeacherPage>
       // If submit succeeds, try to end the session too (it may already be
       // ended from a partial failure — 404 is fine).
       try {
-        await widget.api.endSession(sessionId);
+        await widget.api.endSession(
+          sessionId,
+          endsAt: session['savedAt']?.toString(),
+        );
       } on DioException catch (e) {
         if (e.response?.statusCode != 404) rethrow;
       }
 
-      await _discardSpecificPendingAttendance(session['sessionId'] as String);
+      await _discardSpecificPendingAttendance(sessionId);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -771,6 +834,35 @@ class _TeacherPageState extends State<TeacherPage>
     return roster;
   }
 
+  Map<String, String> _rosterFromSlot(Map<String, dynamic> slot) {
+    final rawRoster = slot['roster'];
+    if (rawRoster is List && rawRoster.isNotEmpty) {
+      final Map<String, String> names = {};
+      for (final entry in rawRoster) {
+        if (entry is Map) {
+          final sid = entry['student_id']?.toString();
+          if (sid != null && sid.isNotEmpty) {
+            names[sid] = entry['student_name']?.toString() ?? sid;
+          }
+        }
+      }
+      if (names.isNotEmpty) return names;
+    }
+    return _generateStudentRoster(
+      slot['start_student_id'] as String?,
+      slot['end_student_id'] as String?,
+    );
+  }
+
+  String _generateSessionTag() {
+    final rng = Random();
+    String tag;
+    do {
+      tag = rng.nextInt(1296).toRadixString(36).padLeft(2, '0');
+    } while (tag == _lastSessionTag || tag == _activeSessionTag);
+    return tag;
+  }
+
   Future<void> _startSession() async {
     if (_selectedSlot == null) {
       ScaffoldMessenger.of(
@@ -787,6 +879,8 @@ class _TeacherPageState extends State<TeacherPage>
       final subjectName = _selectedSlot!['subject_name'] as String;
       final assignmentId = _selectedSlot!['assignment_id'] as int;
       final divisionId = _selectedSlot!['division_id'] as int;
+      final batchId = _selectedSlot!['batch_id'] as int?;
+      final sessionTag = _generateSessionTag();
 
       // 1. Start the session locally immediately without waiting for server network response
       final tempSessionId = 'offline-${DateTime.now().millisecondsSinceEpoch}';
@@ -794,21 +888,29 @@ class _TeacherPageState extends State<TeacherPage>
       _serverSessionCreated = false;
       _activeAssignmentId = assignmentId;
       _activeDivisionId = divisionId;
-      _activeBatchId = _selectedSlot!['batch_id'] as int?;
+      _activeBatchId = batchId;
       _activeDivisionStartStudentId =
           _selectedSlot!['start_student_id'] as String?;
       _activeDivisionEndStudentId = _selectedSlot!['end_student_id'] as String?;
       _finalizationOpen = false;
+      _summary = null;
 
+      _activeSessionTag = sessionTag;
+      _sessionStartedAt = DateTime.now().toUtc();
+      _advertiseTick = 0;
       _globalTotalHits = 0;
       _activeSubjectName = subjectName;
       _activeSubjectCode = _selectedSlot!['subject_code'] as String?;
+      _activeSubjectChunks = buildSubjectChunksForBeacon(
+        divisionId: divisionId,
+        batchId: batchId,
+        sessionTag: sessionTag,
+        subject: subjectName,
+      );
+      _activeSubjectChunkIndex = 0;
       _studentTallies.clear();
       _verifiedStudents.clear();
-      _studentNames = _generateStudentRoster(
-        _activeDivisionStartStudentId,
-        _activeDivisionEndStudentId,
-      );
+      _studentNames = _rosterFromSlot(_selectedSlot!);
       _isAdvertising = true;
 
       // 2. Start local BLE scanning, foreground task, and advertising right away
@@ -842,6 +944,7 @@ class _TeacherPageState extends State<TeacherPage>
         final session = await widget.api.startSession(
           subjectName,
           assignmentId: assignmentId,
+          startsAt: _sessionStartedAt?.toIso8601String(),
         );
         if (!mounted || _sessionId == null) return;
         final serverId = session['id'] as String;
@@ -877,31 +980,57 @@ class _TeacherPageState extends State<TeacherPage>
     _teacherAdvertiseTimer?.cancel();
     await _updateTeacherAdvertisingPayload(subjectName);
 
-    _teacherAdvertiseTimer = Timer.periodic(const Duration(seconds: 4), (
+    // Cycle subject chunks every 2 seconds while keeping hit increments on a
+    // 4-second cadence (every 2nd tick) so full subject names reassemble quickly.
+    _teacherAdvertiseTimer = Timer.periodic(const Duration(seconds: 2), (
       _,
     ) async {
       if (!mounted || !_isAdvertising || _sessionId == null) {
         _teacherAdvertiseTimer?.cancel();
         return;
       }
-      if (!_finalizationOpen) {
+      _advertiseTick++;
+      if (_advertiseTick.isEven && !_finalizationOpen) {
         setState(() {
           _globalTotalHits++;
         });
+      }
+      if (_activeSubjectChunks.isNotEmpty) {
+        _activeSubjectChunkIndex =
+            (_activeSubjectChunkIndex + 1) % _activeSubjectChunks.length;
       }
       await _updateTeacherAdvertisingPayload(subjectName);
     });
   }
 
-  Future<void> _updateTeacherAdvertisingPayload(String subjectName) async {
+  Future<void> _updateTeacherAdvertisingPayload(
+    String subjectName, {
+    bool ended = false,
+  }) async {
     if (_activeDivisionId == null) return;
     try {
-      final payloadBytes = _encodeTeacherPayload(
-        _activeDivisionId!,
-        _activeBatchId,
-        subjectName,
-        _globalTotalHits,
-        _finalizationOpen,
+      final sessionTag = _activeSessionTag ?? '00';
+      final chunks = _activeSubjectChunks.isNotEmpty
+          ? _activeSubjectChunks
+          : buildSubjectChunksForBeacon(
+              divisionId: _activeDivisionId!,
+              batchId: _activeBatchId,
+              sessionTag: sessionTag,
+              subject: subjectName,
+            );
+      final idx = ended
+          ? 0
+          : (_activeSubjectChunkIndex % chunks.length);
+      final payloadBytes = encodeTeacherBeaconPayload(
+        divisionId: _activeDivisionId!,
+        batchId: _activeBatchId,
+        sessionTag: sessionTag,
+        seq: _globalTotalHits,
+        finalizationOpen: _finalizationOpen,
+        ended: ended,
+        chunkIndex: idx,
+        totalChunks: ended ? 1 : chunks.length,
+        subjectChunk: ended ? '' : chunks[idx],
       );
       final data = AdvertiseData(
         serviceUuid: kTeacherServiceUuid,
@@ -934,9 +1063,16 @@ class _TeacherPageState extends State<TeacherPage>
             final studentId = parsed['student_id'] as String;
             final studentDivisionId = parsed['division_id'] as int?;
             final studentBatchId = parsed['batch_id'] as int?;
+            final studentSessionTag = parsed['session_tag'] as String?;
 
             if (studentDivisionId != _activeDivisionId ||
                 studentBatchId != _activeBatchId) {
+              return;
+            }
+            // Reject stale advertisements belonging to a previous session
+            if (studentSessionTag != null &&
+                _activeSessionTag != null &&
+                studentSessionTag != _activeSessionTag) {
               return;
             }
 
@@ -997,76 +1133,8 @@ class _TeacherPageState extends State<TeacherPage>
     });
   }
 
-  Map<String, dynamic>? _extractStudentPayload(DiscoveredDevice device) {
-    if (device.manufacturerData.isEmpty) return null;
-    // Ignore teacher beacons (they use a different service UUID)
-    if (device.serviceUuids.isNotEmpty &&
-        device.serviceUuids.contains(Uuid.parse(kTeacherServiceUuid))) {
-      return null;
-    }
-    try {
-      final bytes = device.manufacturerData;
-      if (bytes.length < 4) return null;
-      // Strict decode — reject garbled BLE noise
-      final payload = utf8.decode(bytes.sublist(2)).trim();
-      if (!payload.contains('|')) return null;
-      // Reject teacher payloads that leak through
-      if (payload.startsWith('T|')) return null;
-      final parts = payload.split('|');
-      final studentId = parts[0];
-      final hits = parts.length > 1 ? int.tryParse(parts[1]) : null;
-      final total = parts.length > 2 ? int.tryParse(parts[2]) : null;
-      int? divisionId;
-      int? batchId;
-      bool verified = false;
-      if (parts.length > 3) {
-        for (final part in parts.sublist(3)) {
-          if (part == 'V') {
-            verified = true;
-            continue;
-          }
-          final scope = part.split(':');
-          if (scope.length == 2) {
-            divisionId = int.tryParse(scope[0]);
-            final parsedBatchId = int.tryParse(scope[1]);
-            batchId = parsedBatchId == 0 ? null : parsedBatchId;
-          }
-        }
-      }
-
-      if (studentId.length >= 5 &&
-          studentId.length <= 12 &&
-          RegExp(r'^[A-Z0-9]+$').hasMatch(studentId)) {
-        if (hits != null && total != null) {
-          return {
-            'student_id': studentId,
-            'hits': hits,
-            'total': total,
-            'verified': verified,
-            'division_id': divisionId,
-            'batch_id': batchId,
-          };
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  List<int> _encodeTeacherPayload(
-    int divisionId,
-    int? batchId,
-    String subject,
-    int seq,
-    bool finalizationOpen,
-  ) {
-    final subjectPart = subject.length > 10
-        ? subject.substring(0, 10)
-        : subject;
-    final fFlag = finalizationOpen ? '|F' : '';
-    return utf8.encode(
-      'T2|$divisionId|${batchId ?? 0}|$subjectPart|$seq$fFlag',
-    );
-  }
+  Map<String, dynamic>? _extractStudentPayload(DiscoveredDevice device) =>
+      extractStudentBeaconPayload(device);
 
   Future<void> _endSession() async {
     if (!mounted) return;
@@ -1179,58 +1247,80 @@ class _TeacherPageState extends State<TeacherPage>
 
     _serverSyncTimer?.cancel();
     _serverSyncTimer = null;
+    _teacherAdvertiseTimer?.cancel();
+    _scanCycleTimer?.cancel();
+    _scanRetryTimer?.cancel();
+    _scanSub?.cancel();
+    _isAdvertising = false;
+    _isScanning = false;
+
+    // Broadcast a short session-ended (|E) beacon immediately so students reset
+    // to "No Active Lecture" right away instead of waiting for the 20s timeout.
+    await _updateTeacherAdvertisingPayload(
+      _activeSubjectName ?? '',
+      ended: true,
+    );
+    final endBeaconHold = Future.delayed(const Duration(milliseconds: 1500));
+    final endedAt = DateTime.now().toUtc();
 
     var sessionId = _sessionId;
     final assignmentId = _activeAssignmentId;
 
-    // If still offline, try one last sync now that session is ending
-    if (sessionId == null || sessionId.startsWith('offline-') || !_serverSessionCreated) {
-      if (assignmentId != null) {
-        try {
-          final serverSession = await widget.api.startSession(
-            _activeSubjectName ?? 'Lecture',
-            assignmentId: assignmentId,
-          );
-          sessionId = serverSession['id'] as String;
-          _sessionId = sessionId;
-          _serverSessionCreated = true;
-        } catch (_) {
-          // Still offline
-        }
-      }
-    }
-
-    final resolvedSessionId = sessionId ?? 'offline-${DateTime.now().millisecondsSinceEpoch}';
     setState(() => _loading = true);
     try {
-      if (_studentNames.isEmpty) {
-        _studentNames = _generateStudentRoster(
-          _activeDivisionStartStudentId,
-          _activeDivisionEndStudentId,
-        );
+      // If still offline, try one last sync now that session is ending
+      if (sessionId == null ||
+          sessionId.startsWith('offline-') ||
+          !_serverSessionCreated) {
+        if (assignmentId != null) {
+          try {
+            final serverSession = await widget.api.startSession(
+              _activeSubjectName ?? 'Lecture',
+              assignmentId: assignmentId,
+              startsAt: _sessionStartedAt?.toIso8601String(),
+            );
+            sessionId = serverSession['id'] as String;
+            _sessionId = sessionId;
+            _serverSessionCreated = true;
+          } catch (_) {
+            // Still offline
+          }
+        }
       }
 
-      final decisions = _studentTallies.values
-          .map(
-            (t) => {
-              'student_id': t.studentId,
-              'student_name':
-                  sanitizeStudentName(
-                    t.studentId,
-                    _studentNames[t.studentId],
-                  ) ??
-                  t.studentId,
-              'is_present':
-                  t.hits > 0 &&
-                  _globalTotalHits > 0 &&
-                  (t.hits / _globalTotalHits) >= 0.75,
-              'hits': t.hits,
-              'total': _globalTotalHits,
-              'verified': t.biometricVerified ||
-                  (_verifiedStudents[t.studentId] == true),
-            },
-          )
-          .toList();
+      final resolvedSessionId =
+          sessionId ?? 'offline-${DateTime.now().millisecondsSinceEpoch}';
+
+      if (_studentNames.isEmpty) {
+        _studentNames = _selectedSlot != null
+            ? _rosterFromSlot(_selectedSlot!)
+            : _generateStudentRoster(
+                _activeDivisionStartStudentId,
+                _activeDivisionEndStudentId,
+              );
+      }
+
+      final decisions = _studentTallies.values.map((t) {
+        final verified =
+            t.biometricVerified || (_verifiedStudents[t.studentId] == true);
+        final hasEnoughHits =
+            t.hits > 0 &&
+            _globalTotalHits > 0 &&
+            (t.hits / _globalTotalHits) >= 0.75;
+        return {
+          'student_id': t.studentId,
+          'student_name':
+              sanitizeStudentName(
+                t.studentId,
+                _studentNames[t.studentId],
+              ) ??
+              t.studentId,
+          'is_present': hasEnoughHits && verified,
+          'hits': t.hits,
+          'total': _globalTotalHits,
+          'verified': verified,
+        };
+      }).toList();
 
       final talliedIds = _studentTallies.keys.toSet();
       for (final entry in _studentNames.entries) {
@@ -1259,13 +1349,14 @@ class _TeacherPageState extends State<TeacherPage>
           subject: _activeSubjectName ?? 'Lecture',
           decisions: decisions,
           totalHits: _globalTotalHits,
+          startedAt: _sessionStartedAt,
         );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
                 'Session ended offline. Attendance saved locally. '
-                'Tap "Upload Pending" to upload when online.',
+                'Tap "Upload" when online.',
               ),
               duration: Duration(seconds: 5),
               backgroundColor: Colors.orange,
@@ -1284,13 +1375,14 @@ class _TeacherPageState extends State<TeacherPage>
             subject: _activeSubjectName ?? 'Lecture',
             decisions: decisions,
             totalHits: _globalTotalHits,
+            startedAt: _sessionStartedAt,
           );
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text(
                   'Network error — attendance saved locally. '
-                  'Tap "Upload Pending" to retry when online.',
+                  'Tap "Upload" to retry when online.',
                 ),
                 duration: Duration(seconds: 5),
                 backgroundColor: Colors.orange,
@@ -1302,24 +1394,33 @@ class _TeacherPageState extends State<TeacherPage>
         attendanceSubmitted = true;
       }
 
-      // Step 2: end the session on server if session was created
-      if (_serverSessionCreated && !resolvedSessionId.startsWith('offline-')) {
+      // Only end on server when attendance was submitted (if submit failed,
+      // pending upload will finalize/end the session cleanly when back online).
+      if (attendanceSubmitted &&
+          _serverSessionCreated &&
+          !resolvedSessionId.startsWith('offline-')) {
         try {
-          await widget.api.endSession(resolvedSessionId);
+          await widget.api.endSession(
+            resolvedSessionId,
+            endsAt: endedAt.toIso8601String(),
+          );
         } on DioException catch (e) {
-          if (e.response?.statusCode != 404) rethrow;
+          if (e.response?.statusCode != 404 && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Attendance saved, but failed to close session on server: '
+                  '${_friendlyError(e)}',
+                ),
+              ),
+            );
+          }
         }
       }
 
-      _teacherAdvertiseTimer?.cancel();
-      await _blePeripheral.stop();
-      _scanSub?.cancel();
-      _isAdvertising = false;
-      _isScanning = false;
-      _globalTotalHits = 0;
-      FlutterForegroundTask.stopService();
-
-      if (attendanceSubmitted && _serverSessionCreated && !resolvedSessionId.startsWith('offline-')) {
+      if (attendanceSubmitted &&
+          _serverSessionCreated &&
+          !resolvedSessionId.startsWith('offline-')) {
         try {
           final summary = await widget.api.getAttendanceSummary(
             resolvedSessionId,
@@ -1327,26 +1428,42 @@ class _TeacherPageState extends State<TeacherPage>
           if (mounted) setState(() => _summary = summary);
         } catch (_) {}
       }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(_friendlyError(error))));
+      }
+    } finally {
+      await endBeaconHold;
+      try {
+        await _blePeripheral.stop();
+      } catch (_) {}
+      FlutterForegroundTask.stopService();
 
       if (mounted) {
         setState(() {
+          _loading = false;
           _sessionId = null;
           _serverSessionCreated = false;
           _activeAssignmentId = null;
           _finalizationOpen = false;
           _activeSubjectName = null;
+          _activeSubjectCode = null;
+          _activeDivisionId = null;
           _activeBatchId = null;
+          _lastSessionTag = _activeSessionTag;
+          _activeSessionTag = null;
+          _sessionStartedAt = null;
+          _activeSubjectChunks = const [];
+          _activeSubjectChunkIndex = 0;
+          _advertiseTick = 0;
+          _globalTotalHits = 0;
           _studentTallies.clear();
           _verifiedStudents.clear();
+          _studentNames = {};
         });
       }
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(_friendlyError(error))));
-    } finally {
-      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -1359,6 +1476,9 @@ class _TeacherPageState extends State<TeacherPage>
       final activeSubjectCode = session['subject_code'] as String?;
       final activeFinalization =
           (session['finalization_open'] as bool?) ?? false;
+      final divisionId = session['division_id'] as int?;
+      final batchId = session['batch_id'] as int?;
+      final sessionTag = _activeSessionTag ?? _generateSessionTag();
 
       setState(() {
         _sessionId = activeId;
@@ -1367,10 +1487,23 @@ class _TeacherPageState extends State<TeacherPage>
         _finalizationOpen = activeFinalization;
         _activeSubjectName = activeSubject;
         _activeSubjectCode = activeSubjectCode;
-        _activeDivisionId = session['division_id'] as int?;
-        _activeBatchId = session['batch_id'] as int?;
+        _activeDivisionId = divisionId;
+        _activeBatchId = batchId;
         _activeDivisionStartStudentId = session['start_student_id'] as String?;
         _activeDivisionEndStudentId = session['end_student_id'] as String?;
+        _activeSessionTag = sessionTag;
+        _sessionStartedAt ??=
+            DateTime.tryParse(session['starts_at']?.toString() ?? '') ??
+            DateTime.now().toUtc();
+        if (divisionId != null) {
+          _activeSubjectChunks = buildSubjectChunksForBeacon(
+            divisionId: divisionId,
+            batchId: batchId,
+            sessionTag: sessionTag,
+            subject: activeSubject,
+          );
+          _activeSubjectChunkIndex = 0;
+        }
       });
 
       // Automatically start BLE advertising and scanning when session is recovered
@@ -1445,6 +1578,8 @@ class _TeacherPageState extends State<TeacherPage>
   Future<void> _logout() async {
     _serverSyncTimer?.cancel();
     _teacherAdvertiseTimer?.cancel();
+    _scanCycleTimer?.cancel();
+    _scanRetryTimer?.cancel();
     await _blePeripheral.stop();
     _scanSub?.cancel();
     FlutterForegroundTask.stopService();
@@ -2184,6 +2319,12 @@ class _StudentPageState extends State<StudentPage>
   DateTime? _lastTeacherBeaconTime;
   BleStatus _bleStatus = BleStatus.unknown;
 
+  bool _lectureDetected = false;
+  String? _activeSessionTag;
+  final Map<String, DateTime> _endedSessionTags = {};
+  final Map<int, String> _subjectChunks = {};
+  int _subjectTotalChunks = 0;
+
   // Debounced proximity
   bool? _proximityOk;
   bool? _rawProximityOk;
@@ -2197,6 +2338,25 @@ class _StudentPageState extends State<StudentPage>
   double get _hitRatio =>
       _totalBeaconReadings > 0 ? _inRangeHits / _totalBeaconReadings : 0.0;
   bool get _meetsThreshold => _hitRatio >= kPresenceThreshold;
+
+  void _resetStudentSessionState() {
+    _proximityDebounceTimer?.cancel();
+    _lastTeacherBeaconTime = null;
+    _lectureDetected = false;
+    _activeSessionTag = null;
+    _currentClassDivisionId = null;
+    _currentClassBatchId = null;
+    _subject = null;
+    _teacherName = null;
+    _subjectChunks.clear();
+    _subjectTotalChunks = 0;
+    _proximityOk = null;
+    _rawProximityOk = null;
+    _finalizationOpen = false;
+    _biometricDone = false;
+    _totalBeaconReadings = 0;
+    _inRangeHits = 0;
+  }
 
   @override
   void initState() {
@@ -2362,18 +2522,19 @@ class _StudentPageState extends State<StudentPage>
   Future<void> _updateStudentAdvertising() async {
     if (_studentIdentifier == null) return;
     try {
-      final vFlag = _biometricDone ? '|V' : '';
-      final scope = _currentClassDivisionId == null
-          ? ''
-          : '|$_currentClassDivisionId:${_currentClassBatchId ?? 0}';
-      final payloadStr =
-          '$_studentIdentifier|$_inRangeHits|$_totalBeaconReadings$scope$vFlag';
-      final idBytes = utf8.encode(payloadStr);
+      final payloadBytes = encodeStudentBeaconPayload(
+        studentId: _studentIdentifier!,
+        hits: _inRangeHits,
+        divisionId: _currentClassDivisionId,
+        batchId: _currentClassBatchId,
+        sessionTag: _activeSessionTag,
+        biometricVerified: _biometricDone,
+      );
       final data = AdvertiseData(
         serviceUuid: kStudentServiceUuid,
         includeDeviceName: false,
         manufacturerId: kManufacturerId,
-        manufacturerData: Uint8List.fromList(idBytes),
+        manufacturerData: Uint8List.fromList(payloadBytes),
       );
       await _blePeripheral.stop();
       await _blePeripheral.start(
@@ -2412,68 +2573,173 @@ class _StudentPageState extends State<StudentPage>
         )
         .listen(
           (device) {
-            // Look for teacher beacon
             final payload = _decodeTeacherPayload(device);
-            if (payload != null) {
-              final divId = payload['divisionId'] as int?;
-              final batchId = payload['batchId'] as int?;
-              if (divId == null ||
-                  !_studentEnrollments.any((e) => e.matches(divId, batchId))) {
-                return; // Ignore neighbor teacher's beacon
-              }
-              final scopeChanged =
-                  _currentClassDivisionId != divId ||
-                  _currentClassBatchId != batchId;
-              if (scopeChanged) {
-                _currentClassDivisionId = divId;
-                _currentClassBatchId = batchId;
-              }
+            if (payload == null) return;
 
-              final rssi = device.rssi;
-              final ok = rssi > kRssiThreshold;
+            final divId = payload['divisionId'] as int?;
+            final batchId = payload['batchId'] as int?;
+            if (divId == null ||
+                !_studentEnrollments.any((e) => e.matches(divId, batchId))) {
+              return; // Ignore neighbor teacher's beacon
+            }
 
-              // Track presence hits for threshold check using sequence numbers.
-              // If seq < _totalBeaconReadings, teacher restarted a new session
-              // (counter reset to 0). Reset our local counters to match.
-              final seq = payload['seq'] as int?;
-              if (seq != null) {
-                if (seq < _totalBeaconReadings) {
-                  // Teacher started a new session — reset student counters
-                  _totalBeaconReadings = 0;
-                  _inRangeHits = 0;
+            final ended = payload['ended'] as bool? ?? false;
+            final sessionTag = payload['sessionTag'] as String?;
+
+            if (ended) {
+              if (sessionTag != null && sessionTag.isNotEmpty) {
+                final now = DateTime.now();
+                _endedSessionTags[sessionTag] = now;
+                _endedSessionTags.removeWhere(
+                  (_, t) => now.difference(t).inSeconds > 15,
+                );
+              }
+              final hadState =
+                  _lectureDetected ||
+                  _subject != null ||
+                  _biometricDone ||
+                  _finalizationOpen ||
+                  _currentClassDivisionId != null ||
+                  _proximityOk != null;
+              if (hadState) {
+                if (mounted) {
+                  setState(_resetStudentSessionState);
+                } else {
+                  _resetStudentSessionState();
                 }
-                if (seq > _totalBeaconReadings) {
-                  _totalBeaconReadings = seq;
-                  if (ok) {
-                    _inRangeHits++;
+                _updateStudentAdvertising();
+              }
+              return;
+            }
+
+            // Ignore delayed packets from a session that just ended
+            if (sessionTag != null) {
+              final endedAt = _endedSessionTags[sessionTag];
+              if (endedAt != null) {
+                if (DateTime.now().difference(endedAt).inSeconds <= 15) {
+                  return;
+                }
+                _endedSessionTags.remove(sessionTag);
+              }
+            }
+
+            final seq = payload['seq'] as int?;
+            final switchedTag =
+                sessionTag != null &&
+                _activeSessionTag != null &&
+                sessionTag != _activeSessionTag;
+            final switchedLegacySeq =
+                seq != null &&
+                ((_totalBeaconReadings > 0 && seq < _totalBeaconReadings) ||
+                    (_biometricDone && seq == 0));
+            final switchedScope =
+                _lectureDetected &&
+                (_currentClassDivisionId != divId ||
+                    _currentClassBatchId != batchId);
+            final isRestartedSession =
+                switchedTag || switchedLegacySeq || switchedScope;
+
+            if (isRestartedSession) {
+              _resetStudentSessionState();
+            }
+
+            var shouldUpdateAdv = false;
+            if (!_lectureDetected) {
+              _lectureDetected = true;
+              shouldUpdateAdv = true;
+            }
+            if (sessionTag != null && _activeSessionTag != sessionTag) {
+              _activeSessionTag = sessionTag;
+              shouldUpdateAdv = true;
+            }
+            if (_currentClassDivisionId != divId ||
+                _currentClassBatchId != batchId) {
+              _currentClassDivisionId = divId;
+              _currentClassBatchId = batchId;
+              shouldUpdateAdv = true;
+            }
+
+            final rssi = device.rssi;
+            final ok = rssi > kRssiThreshold;
+
+            if (seq != null && seq > _totalBeaconReadings) {
+              _totalBeaconReadings = seq;
+              if (ok) {
+                _inRangeHits++;
+              }
+              shouldUpdateAdv = true;
+            }
+
+            if (shouldUpdateAdv) {
+              _updateStudentAdvertising();
+            }
+
+            _lastTeacherBeaconTime = DateTime.now();
+
+            // Debounce proximity changes
+            _updateDebouncedProximity(ok);
+
+            // Detect finalization via BLE (works even without internet)
+            final bleFinalization =
+                payload['finalizationOpen'] as bool? ?? false;
+            var finalizationChanged = false;
+            if (bleFinalization && !_finalizationOpen) {
+              _finalizationOpen = true;
+              finalizationChanged = true;
+              if (mounted && !_meetsThreshold) {
+                _showNotEligibleDialog();
+              }
+            } else if (!bleFinalization && _finalizationOpen) {
+              _finalizationOpen = false;
+              finalizationChanged = true;
+            }
+
+            // Reassemble full subject name from chunks (3| format) or legacy string
+            String? resolvedSubject;
+            final directSubject = payload['subject'] as String?;
+            if (directSubject != null && directSubject.isNotEmpty) {
+              resolvedSubject = directSubject;
+            } else {
+              final chunkIndex = payload['chunkIndex'] as int?;
+              final totalChunks = payload['totalChunks'] as int?;
+              final subjectChunk = payload['subjectChunk'] as String?;
+              if (chunkIndex != null &&
+                  totalChunks != null &&
+                  totalChunks > 0 &&
+                  subjectChunk != null) {
+                if (_subjectTotalChunks != totalChunks) {
+                  _subjectChunks.clear();
+                  _subjectTotalChunks = totalChunks;
+                }
+                _subjectChunks[chunkIndex] = subjectChunk;
+                if (_subjectChunks.length == totalChunks) {
+                  final buffer = StringBuffer();
+                  var complete = true;
+                  for (var i = 0; i < totalChunks; i++) {
+                    final part = _subjectChunks[i];
+                    if (part == null) {
+                      complete = false;
+                      break;
+                    }
+                    buffer.write(part);
                   }
-                  _updateStudentAdvertising();
-                } else if (scopeChanged) {
-                  _updateStudentAdvertising();
+                  if (complete && buffer.isNotEmpty) {
+                    resolvedSubject = buffer.toString();
+                  }
                 }
               }
+            }
 
-              _lastTeacherBeaconTime = DateTime.now();
-
-              // Debounce proximity changes
-              _updateDebouncedProximity(ok);
-
-              // Detect finalization via BLE (works even without internet)
-              final bleFinalization =
-                  payload['finalizationOpen'] as bool? ?? false;
-              if (bleFinalization && !_finalizationOpen) {
-                _finalizationOpen = true;
-                if (!_meetsThreshold) {
-                  _showNotEligibleDialog();
-                }
-              } else if (!bleFinalization && _finalizationOpen) {
-                _finalizationOpen = false;
-              }
-
-              final beaconSubject = payload['subject'] as String?;
+            final subjectChanged =
+                resolvedSubject != null && _subject != resolvedSubject;
+            if (mounted &&
+                (isRestartedSession ||
+                    shouldUpdateAdv ||
+                    finalizationChanged ||
+                    subjectChanged)) {
               setState(() {
-                if (beaconSubject != null && beaconSubject.isNotEmpty) {
-                  _subject = beaconSubject;
+                if (resolvedSubject != null) {
+                  _subject = resolvedSubject;
                 }
               });
             }
@@ -2507,14 +2773,7 @@ class _StudentPageState extends State<StudentPage>
       if (_lastTeacherBeaconTime != null &&
           DateTime.now().difference(_lastTeacherBeaconTime!) >
               const Duration(seconds: 20)) {
-        setState(() {
-          _lastTeacherBeaconTime = null;
-          _proximityOk = null;
-          _rawProximityOk = null;
-          _subject = null;
-          _teacherName = null;
-          _finalizationOpen = false;
-        });
+        setState(_resetStudentSessionState);
         _updateStudentAdvertising();
       }
 
@@ -2540,56 +2799,8 @@ class _StudentPageState extends State<StudentPage>
     });
   }
 
-  Map<String, dynamic>? _decodeTeacherPayload(DiscoveredDevice device) {
-    if (device.manufacturerData.isEmpty) return null;
-    if (device.serviceUuids.isNotEmpty &&
-        !device.serviceUuids.contains(Uuid.parse(kTeacherServiceUuid))) {
-      return null;
-    }
-    try {
-      final bytes = device.manufacturerData;
-      if (bytes.length < 4) return null;
-      // Strict decode — reject garbled BLE noise instead of replacing chars.
-      final payload = utf8.decode(bytes.sublist(2));
-      if (!payload.contains('|')) return null;
-      final parts = payload.split('|');
-      if (parts.length < 4) return null;
-      final isV2 = parts[0] == 'T2';
-      if (!isV2 && parts[0] != 'T') return null;
-
-      final divisionId = int.tryParse(parts[1]);
-      final batchId = isV2 ? int.tryParse(parts[2]) : null;
-      final subjectIndex = isV2 ? 3 : 2;
-      final seqIndex = isV2 ? 4 : 3;
-      final subject = parts.length > subjectIndex
-          ? parts[subjectIndex].trim()
-          : null;
-      final seqStr = parts.length > seqIndex ? parts[seqIndex].trim() : null;
-      final seq = seqStr != null ? int.tryParse(seqStr) : null;
-      final finalizationOpen =
-          parts.length > seqIndex + 1 && parts[seqIndex + 1].trim() == 'F';
-
-      if (divisionId == null) return null;
-      if (subject != null &&
-          (subject.isEmpty || RegExp(r'[\x00-\x1F]').hasMatch(subject))) {
-        return {
-          'divisionId': divisionId,
-          'batchId': batchId == 0 ? null : batchId,
-          'subject': null,
-          'seq': seq,
-          'finalizationOpen': finalizationOpen,
-        };
-      }
-      return {
-        'divisionId': divisionId,
-        'batchId': batchId == 0 ? null : batchId,
-        'subject': subject,
-        'seq': seq,
-        'finalizationOpen': finalizationOpen,
-      };
-    } catch (_) {}
-    return null;
-  }
+  Map<String, dynamic>? _decodeTeacherPayload(DiscoveredDevice device) =>
+      decodeTeacherBeaconPayload(device);
 
   void _scheduleScanRetry() {
     _scanRetryTimer?.cancel();
@@ -2688,14 +2899,30 @@ class _StudentPageState extends State<StudentPage>
     }
 
     // Navigate to face verification
+    final targetSessionTag = _activeSessionTag;
+    final targetDivisionId = _currentClassDivisionId;
+
     if (!mounted) return;
     final verified = await Navigator.of(context).push<bool>(
       MaterialPageRoute(builder: (_) => const FaceVerificationDialog()),
     );
 
     if (verified == true) {
+      if (!mounted) return;
+      if (!_lectureDetected ||
+          !_finalizationOpen ||
+          _activeSessionTag != targetSessionTag ||
+          _currentClassDivisionId != targetDivisionId) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Session ended before face verification completed.'),
+          ),
+        );
+        return;
+      }
+
       // Face matched — set flag and broadcast via BLE
-      _biometricDone = true;
+      setState(() => _biometricDone = true);
       await _updateStudentAdvertising();
 
       if (!mounted) return;
@@ -2749,6 +2976,9 @@ class _StudentPageState extends State<StudentPage>
   }
 
   Future<void> _logout() async {
+    _scanRetryTimer?.cancel();
+    _scanCycleTimer?.cancel();
+    _proximityDebounceTimer?.cancel();
     _scanSub?.cancel();
     _bleStatusSub?.cancel();
     _blePeripheral.stop();
@@ -2852,6 +3082,7 @@ class _StudentPageState extends State<StudentPage>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final hasLecture = _lectureDetected || _subject != null;
     final proximityText = _proximityOk == null
         ? 'Searching for teacher…'
         : (_proximityOk! ? 'In Range' : 'Out of Range');
@@ -2922,12 +3153,12 @@ class _StudentPageState extends State<StudentPage>
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: _subject != null
+                color: hasLecture
                     ? cs.primaryContainer
                     : const Color(0xFFF5F5F5),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: _subject != null
+                  color: hasLecture
                       ? cs.primary.withAlpha(60)
                       : const Color(0xFFE8E8E8),
                 ),
@@ -2938,14 +3169,12 @@ class _StudentPageState extends State<StudentPage>
                     width: 44,
                     height: 44,
                     decoration: BoxDecoration(
-                      color: _subject != null
-                          ? cs.primary
-                          : Colors.grey.shade300,
+                      color: hasLecture ? cs.primary : Colors.grey.shade300,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Icon(
                       Icons.menu_book_rounded,
-                      color: _subject != null ? Colors.white : Colors.grey,
+                      color: hasLecture ? Colors.white : Colors.grey,
                       size: 22,
                     ),
                   ),
@@ -2955,7 +3184,10 @@ class _StudentPageState extends State<StudentPage>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _subject ?? 'No Active Lecture',
+                          _subject ??
+                              (_lectureDetected
+                                  ? 'Loading lecture…'
+                                  : 'No Active Lecture'),
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w600,
@@ -2963,7 +3195,7 @@ class _StudentPageState extends State<StudentPage>
                             letterSpacing: 0.2,
                           ),
                         ),
-                        if (_subject != null &&
+                        if (hasLecture &&
                             _teacherName != null &&
                             _teacherName!.isNotEmpty) ...[
                           const SizedBox(height: 4),
@@ -3251,12 +3483,14 @@ class ApiClient {
 
   Future<Map<String, dynamic>> _authedPost(
     String path,
-    Map<String, dynamic> data,
-  ) async {
+    Map<String, dynamic> data, {
+    Map<String, dynamic>? queryParameters,
+  }) async {
     final token = await _token();
     final response = await _dio.post(
       path,
       data: data,
+      queryParameters: queryParameters,
       options: Options(headers: {'Authorization': 'Bearer $token'}),
     );
     return Map<String, dynamic>.from(response.data as Map);
@@ -3295,13 +3529,21 @@ class ApiClient {
   Future<Map<String, dynamic>> startSession(
     String subject, {
     int? assignmentId,
+    String? startsAt,
   }) => _authedPost('/sessions', {
     'subject': subject,
     'assignment_id': ?assignmentId,
+    'starts_at': ?startsAt,
   });
 
-  Future<Map<String, dynamic>> endSession(String sessionId) =>
-      _authedPost('/sessions/$sessionId/end', {});
+  Future<Map<String, dynamic>> endSession(
+    String sessionId, {
+    String? endsAt,
+  }) => _authedPost(
+    '/sessions/$sessionId/end',
+    {},
+    queryParameters: endsAt != null ? {'ends_at': endsAt} : null,
+  );
 
   Future<Map<String, dynamic>> getActiveSession() =>
       _authedGet('/sessions/active');
@@ -3556,4 +3798,326 @@ String formatStudentLabel(String studentId, String? rawName) {
       : (localRosterCount > 0 ? localRosterCount : detectedCount);
   final total = baseTotal < present ? present : baseTotal;
   return (present: present, total: total);
+}
+
+/// Splits [subject] into UTF-8 chunks sized so each teacher BLE advertisement
+/// fits within the legacy 20-byte manufacturer payload limit.
+List<String> buildSubjectChunksForBeacon({
+  required int divisionId,
+  int? batchId,
+  required String sessionTag,
+  required String subject,
+  int maxPayloadBytes = 20,
+}) {
+  final sanitized = subject.replaceAll(RegExp(r'[\x00-\x1F]'), ' ').trim();
+  if (sanitized.isEmpty) return [''];
+
+  final cleanTag = sessionTag
+      .replaceAll('|', '')
+      .replaceAll(':', '')
+      .toLowerCase()
+      .padRight(2, '0')
+      .substring(0, 2);
+  final scope =
+      '${divisionId.toRadixString(36)}:${(batchId ?? 0).toRadixString(36)}';
+  // Reserve 3 base-36 chars for seq (up to 46,655 hits) so chunk boundaries stay
+  // invariant throughout the session.
+  final fixedHeaderBytes = utf8.encode('3|$scope|${cleanTag}zzzA|00').length;
+  final maxChunkBytes = (maxPayloadBytes - fixedHeaderBytes).clamp(1, 10);
+
+  final chunks = <String>[];
+  final currentRunes = <int>[];
+  var currentBytes = 0;
+
+  for (final rune in sanitized.runes) {
+    final charStr = String.fromCharCode(rune);
+    final charBytes = utf8.encode(charStr).length;
+    if (charBytes > maxChunkBytes) {
+      if (currentRunes.isNotEmpty) {
+        chunks.add(String.fromCharCodes(currentRunes));
+        currentRunes.clear();
+        currentBytes = 0;
+        if (chunks.length >= 35) break;
+      }
+      chunks.add(charStr);
+      if (chunks.length >= 35) break;
+      continue;
+    }
+    if (currentBytes + charBytes > maxChunkBytes) {
+      chunks.add(String.fromCharCodes(currentRunes));
+      currentRunes
+        ..clear()
+        ..add(rune);
+      currentBytes = charBytes;
+      if (chunks.length >= 35) break;
+    } else {
+      currentRunes.add(rune);
+      currentBytes += charBytes;
+    }
+  }
+  if (currentRunes.isNotEmpty && chunks.length < 35) {
+    chunks.add(String.fromCharCodes(currentRunes));
+  }
+  return chunks.isEmpty ? [''] : chunks;
+}
+
+/// Encodes the compact teacher BLE payload (`3|...`) with session tag, status
+/// flag (`A` active, `F` finalization open, `E` ended), and subject chunk.
+List<int> encodeTeacherBeaconPayload({
+  required int divisionId,
+  int? batchId,
+  required String sessionTag,
+  required int seq,
+  bool finalizationOpen = false,
+  bool ended = false,
+  int chunkIndex = 0,
+  int totalChunks = 1,
+  String subjectChunk = '',
+}) {
+  final cleanTag = sessionTag
+      .replaceAll('|', '')
+      .replaceAll(':', '')
+      .toLowerCase()
+      .padRight(2, '0')
+      .substring(0, 2);
+  final scope =
+      '${divisionId.toRadixString(36)}:${(batchId ?? 0).toRadixString(36)}';
+  final flag = ended ? 'E' : (finalizationOpen ? 'F' : 'A');
+  final seq36 = (seq < 0 ? 0 : seq).toRadixString(36);
+  final safeTotal = ended ? 1 : totalChunks.clamp(1, 35);
+  final safeIndex = ended ? 0 : chunkIndex.clamp(0, safeTotal - 1);
+  final chunkHeader =
+      '${safeIndex.toRadixString(36)}${safeTotal.toRadixString(36)}';
+  final body = ended ? '' : subjectChunk;
+  return utf8.encode('3|$scope|$cleanTag$seq36$flag|$chunkHeader$body');
+}
+
+/// Decodes compact (`3|...`) and legacy (`T|...`, `T2|...`) teacher BLE
+/// manufacturer payloads.
+Map<String, dynamic>? decodeTeacherBeaconPayload(DiscoveredDevice device) {
+  if (device.manufacturerData.isEmpty) return null;
+  if (device.serviceUuids.isNotEmpty &&
+      !device.serviceUuids.contains(Uuid.parse(kTeacherServiceUuid))) {
+    return null;
+  }
+  try {
+    final bytes = device.manufacturerData;
+    if (bytes.length < 4) return null;
+    // Strict UTF-8 decode to reject corrupted BLE frames.
+    final payload = utf8.decode(bytes.sublist(2));
+    if (!payload.contains('|')) return null;
+    final parts = payload.split('|');
+    if (parts.length < 4) return null;
+
+    if (parts[0] == '3') {
+      final scopeParts = parts[1].split(':');
+      if (scopeParts.length != 2) return null;
+      final divisionId = int.tryParse(scopeParts[0], radix: 36);
+      final rawBatch = int.tryParse(scopeParts[1], radix: 36);
+      if (divisionId == null || rawBatch == null) return null;
+
+      final meta = parts[2];
+      if (meta.length < 4) return null;
+      final sessionTag = meta.substring(0, 2);
+      final flag = meta.substring(meta.length - 1);
+      final seq = int.tryParse(meta.substring(2, meta.length - 1), radix: 36);
+      if (seq == null) return null;
+      if (flag != 'A' && flag != 'F' && flag != 'E') return null;
+
+      final chunkBody = parts.sublist(3).join('|');
+      if (chunkBody.length < 2) return null;
+      final chunkIndex = int.tryParse(chunkBody.substring(0, 1), radix: 36);
+      final totalChunks = int.tryParse(chunkBody.substring(1, 2), radix: 36);
+      if (chunkIndex == null ||
+          totalChunks == null ||
+          totalChunks <= 0 ||
+          chunkIndex >= totalChunks) {
+        return null;
+      }
+      final subjectChunk = chunkBody.substring(2);
+      if (RegExp(r'[\x00-\x1F]').hasMatch(subjectChunk)) return null;
+
+      return {
+        'divisionId': divisionId,
+        'batchId': rawBatch == 0 ? null : rawBatch,
+        'sessionTag': sessionTag,
+        'seq': seq,
+        'finalizationOpen': flag == 'F',
+        'ended': flag == 'E',
+        'chunkIndex': chunkIndex,
+        'totalChunks': totalChunks,
+        'subjectChunk': subjectChunk,
+      };
+    }
+
+    final isV2 = parts[0] == 'T2';
+    if (!isV2 && parts[0] != 'T') return null;
+
+    final divisionId = int.tryParse(parts[1]);
+    final batchId = isV2 ? int.tryParse(parts[2]) : null;
+    final subjectIndex = isV2 ? 3 : 2;
+    final seqIndex = isV2 ? 4 : 3;
+    final subject = parts.length > subjectIndex
+        ? parts[subjectIndex].trim()
+        : null;
+    final seqStr = parts.length > seqIndex ? parts[seqIndex].trim() : null;
+    final seq = seqStr != null ? int.tryParse(seqStr) : null;
+    final finalizationOpen =
+        parts.length > seqIndex + 1 && parts[seqIndex + 1].trim() == 'F';
+
+    if (divisionId == null) return null;
+    if (subject != null &&
+        (subject.isEmpty || RegExp(r'[\x00-\x1F]').hasMatch(subject))) {
+      return {
+        'divisionId': divisionId,
+        'batchId': batchId == 0 ? null : batchId,
+        'subject': null,
+        'seq': seq,
+        'finalizationOpen': finalizationOpen,
+        'ended': false,
+      };
+    }
+    return {
+      'divisionId': divisionId,
+      'batchId': batchId == 0 ? null : batchId,
+      'subject': subject,
+      'seq': seq,
+      'finalizationOpen': finalizationOpen,
+      'ended': false,
+    };
+  } catch (_) {}
+  return null;
+}
+
+/// Encodes the student BLE advertisement payload, binding biometric
+/// verification strictly to an active session (`sessionTag`) and division scope.
+List<int> encodeStudentBeaconPayload({
+  required String studentId,
+  required int hits,
+  int? divisionId,
+  int? batchId,
+  String? sessionTag,
+  bool biometricVerified = false,
+}) {
+  if (divisionId == null) {
+    // Outside an active session, never broadcast scope or verification flags.
+    return utf8.encode('$studentId|0|0');
+  }
+  final safeHits = hits < 0 ? 0 : hits;
+  if (sessionTag != null && sessionTag.isNotEmpty) {
+    final cleanTag = sessionTag
+        .replaceAll('|', '')
+        .replaceAll(':', '')
+        .toLowerCase()
+        .padRight(2, '0')
+        .substring(0, 2);
+    final div36 = divisionId.toRadixString(36);
+    final batch36 = (batchId ?? 0).toRadixString(36);
+    final hits36 = safeHits.toRadixString(36);
+    final vSuffix = biometricVerified ? 'V' : '';
+    return utf8.encode('$studentId|$hits36|$div36:$batch36:$cleanTag$vSuffix');
+  }
+  final vFlag = biometricVerified ? '|V' : '';
+  return utf8.encode(
+    '$studentId|$safeHits|$safeHits|$divisionId:${batchId ?? 0}$vFlag',
+  );
+}
+
+/// Parses both compact session-tagged and legacy student BLE advertisement
+/// payloads while rejecting teacher packets and malformed noise.
+Map<String, dynamic>? extractStudentBeaconPayload(DiscoveredDevice device) {
+  if (device.manufacturerData.isEmpty) return null;
+
+  if (device.serviceUuids.isNotEmpty &&
+      device.serviceUuids.contains(Uuid.parse(kTeacherServiceUuid))) {
+    return null;
+  }
+
+  try {
+    final bytes = device.manufacturerData;
+    if (bytes.length < 4) return null;
+    final payload = utf8.decode(bytes.sublist(2)).trim();
+    if (!payload.contains('|')) return null;
+    if (payload.startsWith('T|') ||
+        payload.startsWith('T2|') ||
+        payload.startsWith('3|')) {
+      return null;
+    }
+
+    final parts = payload.split('|');
+    final studentId = parts[0];
+    if (studentId.length < 5 ||
+        studentId.length > 12 ||
+        !RegExp(r'^[A-Z0-9]+$').hasMatch(studentId)) {
+      return null;
+    }
+
+    // Compact format: <id>|<hits36>|<div36>:<batch36>:<tag2>[V] (or |V)
+    if (parts.length >= 3 && parts[2].contains(':')) {
+      final hits = int.tryParse(parts[1], radix: 36);
+      if (hits == null) return null;
+      final scope = parts[2].split(':');
+      if (scope.length < 2) return null;
+      final divisionId = int.tryParse(scope[0], radix: 36);
+      final parsedBatchId = int.tryParse(scope[1], radix: 36);
+      if (divisionId == null || parsedBatchId == null) return null;
+      final batchId = parsedBatchId == 0 ? null : parsedBatchId;
+
+      String? sessionTag;
+      bool verified = parts.length > 3 && parts.sublist(3).contains('V');
+      if (scope.length >= 3 && scope[2].isNotEmpty) {
+        final tagPart = scope[2];
+        if (tagPart.length >= 3 && tagPart.endsWith('V')) {
+          sessionTag = tagPart.substring(0, tagPart.length - 1);
+          verified = true;
+        } else {
+          sessionTag = tagPart;
+        }
+      }
+
+      return {
+        'student_id': studentId,
+        'hits': hits,
+        'total': hits,
+        'verified': verified,
+        'division_id': divisionId,
+        'batch_id': batchId,
+        'session_tag': sessionTag,
+      };
+    }
+
+    // Legacy format: <id>|<hits>|<total>[|<divId>:<batchId>][|V]
+    final hits = parts.length > 1 ? int.tryParse(parts[1]) : null;
+    final total = parts.length > 2 ? int.tryParse(parts[2]) : null;
+    if (hits == null || total == null) return null;
+
+    int? divisionId;
+    int? batchId;
+    bool verified = false;
+    if (parts.length > 3) {
+      for (final part in parts.sublist(3)) {
+        if (part == 'V') {
+          verified = true;
+          continue;
+        }
+        final scope = part.split(':');
+        if (scope.length == 2) {
+          divisionId = int.tryParse(scope[0]);
+          final parsedBatchId = int.tryParse(scope[1]);
+          batchId = parsedBatchId == 0 ? null : parsedBatchId;
+        }
+      }
+    }
+
+    return {
+      'student_id': studentId,
+      'hits': hits,
+      'total': total,
+      'verified': verified,
+      'division_id': divisionId,
+      'batch_id': batchId,
+      'session_tag': null,
+    };
+  } catch (_) {}
+  return null;
 }

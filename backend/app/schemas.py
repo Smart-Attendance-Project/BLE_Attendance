@@ -50,6 +50,7 @@ class UserOut(BaseModel):
 class SessionCreateRequest(BaseModel):
     subject: str = Field(min_length=2, max_length=120)
     assignment_id: Optional[int] = None
+    starts_at: Optional[datetime] = None
 
 
 class SessionOut(BaseModel):
