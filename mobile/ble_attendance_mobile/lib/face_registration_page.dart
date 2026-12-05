@@ -46,14 +46,17 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
   String _statusText = 'Position your face in the oval';
   bool _success = false;
 
-  // Stream & screen-flash state
+  // Stream & screen-flash state (natural-light still checked first, then flash)
   bool _isStreamActive = false;
   bool _isProcessingFrame = false;
   bool _isCapturingStill = false;
+  bool _needsFlashBboxRefresh = false;
   LivenessStreamFeedback? _streamFeedback;
   ScreenFlashCoordinator? _flashCoordinator;
   FlashColor? _activeFlashColor;
   Rect? _lastFaceBbox;
+  LivenessResult? _pendingStillLiveness;
+  List<double>? _pendingEmbedding;
 
   @override
   void initState() {
@@ -70,7 +73,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
       },
       onCompleted: (flashResult) {
         if (!mounted || _success) return;
-        _captureAfterFlash(flashResult);
+        _finalizeRegistrationAfterFlash(flashResult);
       },
     );
     _init();
@@ -150,16 +153,42 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         final flashCoord = _flashCoordinator;
         if (flashCoord != null &&
             flashCoord.isActive &&
-            _lastFaceBbox != null &&
             _cameraController != null) {
-          flashCoord.handleStreamFrame(
-            image,
-            lastFaceBbox: _lastFaceBbox!,
-            sensorOrientation: _cameraController!.description.sensorOrientation,
-          );
+          if (_needsFlashBboxRefresh && !_isProcessingFrame) {
+            _isProcessingFrame = true;
+            try {
+              final inputImage = LivenessDetector.inputImageFromCameraImage(
+                image: image,
+                camera: _cameraController!.description,
+              );
+              if (inputImage != null) {
+                final faces = await _faceDetector.processImage(inputImage);
+                if (faces.length == 1) {
+                  _lastFaceBbox = faces.first.boundingBox;
+                } else if (faces.length > 1) {
+                  _resetToRetry(
+                    'Multiple faces detected during light check.',
+                  );
+                  return;
+                }
+                _needsFlashBboxRefresh = false;
+              }
+            } catch (_) {
+              _needsFlashBboxRefresh = false;
+            } finally {
+              _isProcessingFrame = false;
+            }
+          }
+          if (_lastFaceBbox != null && flashCoord.isActive) {
+            flashCoord.handleStreamFrame(
+              image,
+              lastFaceBbox: _lastFaceBbox!,
+              sensorOrientation: _cameraController!.description.sensorOrientation,
+            );
+          }
           return;
         }
-        if (_isProcessingFrame) return;
+        if (_pendingStillLiveness != null || _isProcessingFrame) return;
         _isProcessingFrame = true;
 
         try {
@@ -182,6 +211,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
           if (mounted &&
               !_isCapturingStill &&
               !_success &&
+              _pendingStillLiveness == null &&
               !(flashCoord?.isActive ?? false)) {
             _lastFaceBbox = feedback.face?.boundingBox;
             setState(() {
@@ -193,7 +223,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
                 _lastFaceBbox != null &&
                 (feedback.passiveReady ||
                     feedback.status == LivenessStreamStatus.passed)) {
-              _startFlashCheck();
+              _captureNeutralStillFirst();
             }
           }
         } catch (e) {
@@ -222,18 +252,16 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
   }
 
   // -----------------------------------------------------------------------
-  // Screen-Flash & Registration Capture Flow
+  // Neutral Still Check -> Post-Still Screen-Flash Registration Flow
   // -----------------------------------------------------------------------
 
-  void _startFlashCheck() {
-    if (_processing || _isCapturingStill || _success) return;
-    final coord = _flashCoordinator;
-    if (coord == null || coord.isActive || _lastFaceBbox == null) return;
-    coord.start();
-  }
-
-  Future<void> _captureAfterFlash(ScreenFlashResult flashResult) async {
-    if (_processing || _isCapturingStill || _success) return;
+  Future<void> _captureNeutralStillFirst() async {
+    if (_processing ||
+        _isCapturingStill ||
+        _success ||
+        _pendingStillLiveness != null) {
+      return;
+    }
     if (!mounted ||
         _cameraController == null ||
         !_cameraController!.value.isInitialized) {
@@ -244,11 +272,11 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
     setState(() {
       _processing = true;
       _activeFlashColor = null;
-      _statusText = 'Checking liveness & capturing profile…';
+      _statusText = 'Checking face & anti-spoofing…';
     });
 
     await _stopImageStream();
-    await Future.delayed(const Duration(milliseconds: 140));
+    await Future.delayed(const Duration(milliseconds: 120));
 
     if (!mounted ||
         _cameraController == null ||
@@ -260,13 +288,9 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
 
     try {
       final xFile = await _cameraController!.takePicture();
-      await _processRegistrationPicture(xFile, flashResult: flashResult);
+      await _processRegistrationPicture(xFile);
     } catch (e) {
-      setState(() {
-        _statusText = 'Capture error: ${_shortError(e)}';
-        _processing = false;
-      });
-      _resumeStreamDelayed();
+      _resetToRetry('Capture error: ${_shortError(e)}');
     } finally {
       _isCapturingStill = false;
     }
@@ -276,6 +300,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
     if (_processing ||
         _isCapturingStill ||
         _success ||
+        _pendingStillLiveness != null ||
         _cameraController == null ||
         !_cameraController!.value.isInitialized) {
       return;
@@ -287,49 +312,33 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
       });
       return;
     }
-    _startFlashCheck();
+    _captureNeutralStillFirst();
   }
 
-  Future<void> _processRegistrationPicture(
-    XFile xFile, {
-    required ScreenFlashResult flashResult,
-  }) async {
+  Future<void> _processRegistrationPicture(XFile xFile) async {
     try {
       final bytes = await xFile.readAsBytes();
       final inputImage = InputImage.fromFilePath(xFile.path);
       final faces = await _faceDetector.processImage(inputImage);
 
       if (faces.isEmpty) {
-        setState(() {
-          _statusText = 'No face detected. Try again.';
-          _processing = false;
-        });
-        _resumeStreamDelayed();
+        _resetToRetry('No face detected. Try again.');
         return;
       }
       if (faces.length > 1) {
-        setState(() {
-          _statusText = 'Multiple faces detected. Only one face allowed.';
-          _processing = false;
-        });
-        _resumeStreamDelayed();
+        _resetToRetry('Multiple faces detected. Only one face allowed.');
         return;
       }
 
       final rawImage = img.decodeImage(bytes);
       if (rawImage == null) {
-        setState(() {
-          _statusText = 'Failed to process image. Try again.';
-          _processing = false;
-        });
-        _resumeStreamDelayed();
+        _resetToRetry('Failed to process image. Try again.');
         return;
       }
       final fullImage = img.bakeOrientation(rawImage);
       final face = faces.first;
       final rect = face.boundingBox;
 
-      // Crop with 20% padding for robust embeddings
       final cropped = FaceRecognizer.cropFace(
         fullImage,
         bboxX: rect.left.toInt(),
@@ -339,7 +348,6 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         padding: 0.2,
       );
 
-      // Analyze face lighting
       final faceOnly = FaceRecognizer.cropFace(
         fullImage,
         bboxX: rect.left.toInt(),
@@ -374,8 +382,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         );
       }
 
-      // Secondary anti-spoofing check: enforce UIDAI + SilentFace AND
-      // randomized screen-flash reflection without any blink bypass.
+      // Check UIDAI + SilentFace on clean untinted photo first.
       final stillLiveness = _livenessDetector.check(
         fullImage,
         bboxX: rect.left.toInt(),
@@ -388,45 +395,80 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         headEulerAngleZ: face.headEulerAngleZ,
       );
 
-      final livenessFailure =
-          evaluateCombinedLiveness(stillLiveness, flashResult);
-      if (livenessFailure != null) {
-        setState(() {
-          _statusText = livenessFailure;
-          _processing = false;
-          _activeFlashColor = null;
-          _lastFaceBbox = null;
-        });
-        _resumeStreamDelayed();
+      if (!stillLiveness.isLive) {
+        final uStr = stillLiveness.liveScore.toStringAsFixed(2);
+        final sfStr = stillLiveness.nnLiveScore != null
+            ? ', sf=${stillLiveness.nnLiveScore!.toStringAsFixed(2)}'
+            : '';
+        _resetToRetry(
+          'Liveness check failed (${stillLiveness.spoofType}; u=$uStr$sfStr). '
+          'Hold a real live face steadily in the oval.',
+        );
         return;
       }
 
-      // Generate embedding
-      setState(() => _statusText = 'Generating biometric embedding…');
       final embedding = _recognizer.getEmbedding(cropped);
+      if (!mounted || _success) return;
 
-      // Upload to server
-      setState(() => _statusText = 'Uploading to server…');
+      _pendingStillLiveness = stillLiveness;
+      _pendingEmbedding = embedding;
+      _needsFlashBboxRefresh = true;
+      setState(() {
+        _processing = false;
+        _isCapturingStill = false;
+        _statusText = 'Face captured — starting live light check…';
+      });
+
+      await _startImageStream();
+      if (!mounted || _success || !_isStreamActive) {
+        _resetToRetry('Could not start light check stream. Try again.');
+        return;
+      }
+      _flashCoordinator?.start();
+    } catch (e) {
+      _resetToRetry('Error: ${_shortError(e)}');
+    } finally {
       try {
-        final ok = await widget.onUpload(embedding);
-        if (!ok) {
-          setState(() {
-            _statusText = 'Server rejected the registration. Try again.';
-            _processing = false;
-          });
-          _resumeStreamDelayed();
-          return;
-        }
-      } catch (e) {
-        setState(() {
-          _statusText = 'Upload failed: ${_shortError(e)}';
-          _processing = false;
-        });
-        _resumeStreamDelayed();
+        await File(xFile.path).delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _finalizeRegistrationAfterFlash(
+    ScreenFlashResult flashResult,
+  ) async {
+    final pendingStill = _pendingStillLiveness;
+    final embedding = _pendingEmbedding;
+    _pendingStillLiveness = null;
+    _pendingEmbedding = null;
+
+    setState(() {
+      _processing = true;
+      _activeFlashColor = null;
+      _statusText = 'Evaluating light reflection…';
+    });
+
+    await _stopImageStream();
+
+    if (pendingStill == null || embedding == null) {
+      _resetToRetry('Registration state reset. Please try again.');
+      return;
+    }
+
+    final failure = evaluateCombinedLiveness(pendingStill, flashResult);
+    if (failure != null) {
+      _resetToRetry(failure);
+      return;
+    }
+
+    try {
+      setState(() => _statusText = 'Uploading to server…');
+      final ok = await widget.onUpload(embedding);
+      if (!ok) {
+        _resetToRetry('Server rejected the registration. Try again.');
         return;
       }
 
-      // Save locally
       setState(() => _statusText = 'Saving face profile locally…');
       final embStr = await _storage.read(key: 'face_embedding');
       List<List<double>> embeddingsList = [];
@@ -450,6 +492,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
       );
       await _storage.write(key: 'face_registered', value: 'true');
 
+      if (!mounted) return;
       setState(() {
         _success = true;
         _statusText = '✅ Face registered successfully!';
@@ -459,16 +502,23 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
       await Future.delayed(const Duration(seconds: 2));
       if (mounted) Navigator.of(context).pop(true);
     } catch (e) {
-      setState(() {
-        _statusText = 'Error: ${_shortError(e)}';
-        _processing = false;
-      });
-      _resumeStreamDelayed();
-    } finally {
-      try {
-        await File(xFile.path).delete();
-      } catch (_) {}
+      _resetToRetry('Upload failed: ${_shortError(e)}');
     }
+  }
+
+  void _resetToRetry(String message) {
+    _flashCoordinator?.cancel();
+    _pendingStillLiveness = null;
+    _pendingEmbedding = null;
+    _needsFlashBboxRefresh = false;
+    if (!mounted) return;
+    setState(() {
+      _statusText = message;
+      _processing = false;
+      _activeFlashColor = null;
+      _lastFaceBbox = null;
+    });
+    _resumeStreamDelayed();
   }
 
   void _resumeStreamDelayed() {
@@ -619,6 +669,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
                         child: FilledButton.icon(
                           onPressed: _processing ||
                                   _success ||
+                                  _pendingStillLiveness != null ||
                                   (_flashCoordinator?.isActive ?? false)
                               ? null
                               : _manualCapture,
@@ -633,7 +684,8 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
                                 )
                               : const Icon(Icons.camera_alt_rounded),
                           label: Text(
-                            (_flashCoordinator?.isActive ?? false)
+                            (_flashCoordinator?.isActive ?? false) ||
+                                    _pendingStillLiveness != null
                                 ? 'Checking Light…'
                                 : (_processing
                                     ? 'Processing…'

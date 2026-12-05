@@ -445,11 +445,28 @@ void main() {
     });
 
     test('evaluateCombinedLiveness never bypasses spoof verdicts or replay failures', () {
-      const livePassive = LivenessResult(
+      const liveStrongBoth = LivenessResult(
         isLive: true,
         liveScore: 0.98,
         spoofPrintScore: 0.01,
         spoofReplayScore: 0.02,
+        nnLiveScore: 0.88,
+        uidaiAttempted: true,
+      );
+      const liveBorderlineUidai = LivenessResult(
+        isLive: true,
+        liveScore: 0.92,
+        spoofPrintScore: 0.08,
+        spoofReplayScore: 0.12,
+        nnLiveScore: 0.80,
+        uidaiAttempted: true,
+      );
+      const liveLowSilentFace = LivenessResult(
+        isLive: true,
+        liveScore: 0.97,
+        spoofPrintScore: 0.15,
+        spoofReplayScore: 0.50,
+        nnLiveScore: 0.35,
         uidaiAttempted: true,
       );
       const spoofPassive = LivenessResult(
@@ -457,6 +474,7 @@ void main() {
         liveScore: 0.40,
         spoofPrintScore: 0.60,
         spoofReplayScore: 0.80,
+        nnLiveScore: 0.10,
         failureReason: 'screen replay detected',
         uidaiAttempted: true,
       );
@@ -465,12 +483,12 @@ void main() {
         sufficientData: true,
         oppositeShift: false,
         brightAmbient: false,
-        deltaRB: 12.0,
-        normDeltaRB: 0.10,
+        deltaRB: 2.5,
+        normDeltaRB: 0.02,
         positiveZones: 3,
         avgLuma: 120.0,
       );
-      const flatReplayFlash = ScreenFlashResult(
+      const weakAmbientFlash = ScreenFlashResult(
         passed: false,
         sufficientData: true,
         oppositeShift: false,
@@ -478,21 +496,49 @@ void main() {
         deltaRB: 0.2,
         normDeltaRB: 0.002,
         positiveZones: 0,
-        avgLuma: 120.0,
+        avgLuma: 135.0,
         failureReason: 'No live light reflection detected.',
+      );
+      const negativeShiftFlash = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: -0.6,
+        normDeltaRB: -0.005,
+        positiveZones: 0,
+        avgLuma: 120.0,
+      );
+      const oppositeShiftFlash = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: true,
+        brightAmbient: false,
+        deltaRB: -2.0,
+        normDeltaRB: -0.015,
+        positiveZones: 0,
+        avgLuma: 120.0,
       );
 
       // Spoof still image must fail even if flash looked ok
       expect(evaluateCombinedLiveness(spoofPassive, goodFlash), isNotNull);
 
-      // Screen replay failing flash must fail even if passive still passed
-      expect(evaluateCombinedLiveness(livePassive, flatReplayFlash), isNotNull);
+      // Weak flash fails when either UIDAI or SilentFace is below high confidence
+      expect(evaluateCombinedLiveness(liveBorderlineUidai, weakAmbientFlash), isNotNull);
+      expect(evaluateCombinedLiveness(liveLowSilentFace, weakAmbientFlash), isNotNull);
+
+      // Bright-room weak flash passes ONLY when both neural models strongly agree live
+      expect(evaluateCombinedLiveness(liveStrongBoth, weakAmbientFlash), isNull);
+
+      // Any negative shift or opposite shift rejects even with strong neural scores
+      expect(evaluateCombinedLiveness(liveStrongBoth, negativeShiftFlash), isNotNull);
+      expect(evaluateCombinedLiveness(liveStrongBoth, oppositeShiftFlash), isNotNull);
 
       // Missing flash result fails
-      expect(evaluateCombinedLiveness(livePassive, null), isNotNull);
+      expect(evaluateCombinedLiveness(liveStrongBoth, null), isNotNull);
 
-      // Both passing succeeds
-      expect(evaluateCombinedLiveness(livePassive, goodFlash), isNull);
+      // Both passing succeeds (including borderline UIDAI with strong flash)
+      expect(evaluateCombinedLiveness(liveBorderlineUidai, goodFlash), isNull);
 
       // Outdoor bright sunlight requires high UIDAI live confidence
       const outdoorFlash = ScreenFlashResult(
@@ -505,15 +551,8 @@ void main() {
         positiveZones: 1,
         avgLuma: 205.0,
       );
-      const borderlinePassive = LivenessResult(
-        isLive: true,
-        liveScore: 0.91,
-        spoofPrintScore: 0.09,
-        spoofReplayScore: 0.05,
-        uidaiAttempted: true,
-      );
-      expect(evaluateCombinedLiveness(borderlinePassive, outdoorFlash), isNotNull);
-      expect(evaluateCombinedLiveness(livePassive, outdoorFlash), isNull);
+      expect(evaluateCombinedLiveness(liveBorderlineUidai, outdoorFlash), isNotNull);
+      expect(evaluateCombinedLiveness(liveStrongBoth, outdoorFlash), isNull);
     });
   });
 }

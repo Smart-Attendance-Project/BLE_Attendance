@@ -68,6 +68,9 @@ class LivenessResult {
   final double spoofPrintScore;
   final double spoofReplayScore;
 
+  /// Optional SilentFace live probability (when `silentface.tflite` ran).
+  final double? nnLiveScore;
+
   /// Human-readable reason when [isLive] is false.
   final String? failureReason;
 
@@ -79,6 +82,7 @@ class LivenessResult {
     required this.liveScore,
     required this.spoofPrintScore,
     required this.spoofReplayScore,
+    this.nnLiveScore,
     this.failureReason,
     this.uidaiAttempted = false,
   });
@@ -624,13 +628,13 @@ class LivenessDetector {
       final strongReplay =
           nnReplayScore != null &&
           nnLiveScore != null &&
-          nnReplayScore > 0.65 &&
-          nnLiveScore < 0.30;
+          nnLiveScore < 0.10 &&
+          nnReplayScore > 0.80;
       final strongPrint =
           nnPrintScore != null &&
           nnLiveScore != null &&
-          nnPrintScore > 0.75 &&
-          nnLiveScore < 0.25;
+          nnLiveScore < 0.10 &&
+          nnPrintScore > 0.80;
 
       final isLive = uidaiLive && !strongReplay && !strongPrint;
       String? failureReason;
@@ -659,6 +663,7 @@ class LivenessDetector {
         liveScore: (1.0 - uidaiScore).clamp(0.0, 1.0).toDouble(),
         spoofPrintScore: nnPrintScore ?? uidaiScore,
         spoofReplayScore: nnReplayScore ?? 0.0,
+        nnLiveScore: nnLiveScore,
         failureReason: failureReason,
         uidaiAttempted: true,
       );
@@ -761,12 +766,16 @@ class LivenessDetector {
       liveScore: liveScore,
       spoofPrintScore: spoofPrintScore,
       spoofReplayScore: spoofReplayScore,
+      nnLiveScore: nnLiveScore,
     );
   }
 
   /// Runs SilentFace (`silentface.tflite`) on an 80x80 expanded face crop and
   /// returns `(printProb, liveProb, replayProb)`, normalized via softmax if the
   /// raw model output is unnormalized logits.
+  ///
+  /// MiniFASNet expects raw BGR pixel floats in `[0.0 .. 255.0]` (matching
+  /// `Silent-Face-Anti-Spoofing`'s `to_tensor` without `/ 255.0` scaling).
   (double, double, double)? _runSilentFace(
     img.Image fullImage, {
     required int bboxX,
@@ -801,9 +810,9 @@ class LivenessDetector {
       for (int row = 0; row < 80; row++) {
         for (int col = 0; col < 80; col++) {
           final p = nnResized.getPixel(col, row);
-          final r = p.r.toDouble() / 255.0;
-          final g = p.g.toDouble() / 255.0;
-          final b = p.b.toDouble() / 255.0;
+          final r = p.r.toDouble();
+          final g = p.g.toDouble();
+          final b = p.b.toDouble();
 
           final base = row * 80 + col;
           input[0 * 80 * 80 + base] = b; // B
@@ -1000,11 +1009,14 @@ class LivenessDetector {
 enum FlashColor { red, blue }
 
 extension FlashColorUi on FlashColor {
+  /// Bright Red-Orange vs Cyan-Blue maximizes diffuse skin `(R - B)` contrast
+  /// while keeping perceived screen brightness closely matched so camera
+  /// auto-exposure stays stable.
   Color get screenColor => this == FlashColor.red
-      ? const Color(0xFFFF1A24)
-      : const Color(0xFF1459FF);
+      ? const Color(0xFFFF3B1F)
+      : const Color(0xFF00E5FF);
 
-  String get label => this == FlashColor.red ? 'Red' : 'Blue';
+  String get label => this == FlashColor.red ? 'Red' : 'Cyan';
 }
 
 /// Sampled mean RGB and diffuse skin zone `(R - B)` values from one camera
@@ -1077,13 +1089,13 @@ class RawImagePlane {
   });
 }
 
-/// Evaluates whether the face reflects randomized Red vs Blue screen light in
-/// real time (physics check that pre-recorded blinking videos cannot fake).
+/// Evaluates whether the face reflects randomized Red-Orange vs Cyan screen
+/// light in real time (physics check that pre-recorded videos cannot fake).
 class ScreenFlashAnalyzer {
-  static const double minDeltaRB = 1.2;
-  static const double minNormDeltaRB = 0.012;
-  static const int minPositiveZones = 2;
-  static const double brightAmbientThreshold = 195.0;
+  static const double minDeltaRB = 0.45;
+  static const double minNormDeltaRB = 0.004;
+  static const int minPositiveZones = 1;
+  static const double brightAmbientThreshold = 190.0;
 
   late final List<FlashColor> sequence;
   final List<SkinColorSample> _redSamples = [];
@@ -1147,7 +1159,7 @@ class ScreenFlashAnalyzer {
 
     // Color shifted in the opposite direction of our randomized flash order
     // — strong indicator of a playing video shifting colors independently.
-    if (deltaRB < -0.5) {
+    if (deltaRB < -1.0) {
       return ScreenFlashResult(
         passed: false,
         sufficientData: true,

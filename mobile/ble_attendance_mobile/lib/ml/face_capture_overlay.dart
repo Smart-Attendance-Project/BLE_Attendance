@@ -43,16 +43,16 @@ Color resolveLivenessOverlayColor(
   }
 }
 
-/// Coordinates the 2-phase (~0.8s) randomized Red/Blue screen-flash sequence
-/// over an active [CameraController] image stream.
+/// Coordinates the 2-phase (~1.7s) randomized Red-Orange/Cyan screen-flash
+/// reflection sequence over an active [CameraController] image stream.
 class ScreenFlashCoordinator {
   ScreenFlashCoordinator({
     required this.onPhaseColorChanged,
     required this.onCompleted,
-    this.warmupMs = 130,
-    this.minPhaseMs = 380,
-    this.maxPhaseMs = 700,
-    this.targetSamplesPerPhase = 2,
+    this.warmupMs = 450,
+    this.minPhaseMs = 850,
+    this.maxPhaseMs = 1200,
+    this.targetSamplesPerPhase = 3,
   });
 
   final void Function(FlashColor? color, int phaseIndex, int totalPhases)
@@ -172,44 +172,63 @@ class ScreenFlashCoordinator {
   }
 }
 
-/// Enforces passive/neural anti-spoofing together with active Red/Blue screen
-/// reflection so blinking videos or printed photos cannot bypass verification.
+/// Enforces passive/neural anti-spoofing together with active Red-Orange/Cyan
+/// screen reflection so blinking videos or printed photos cannot bypass check.
 ///
-/// Returns `null` when both checks pass, or a user-facing failure reason.
+/// Returns `null` when checks pass, or a user-facing failure reason with brief
+/// diagnostics.
 String? evaluateCombinedLiveness(
   LivenessResult stillLiveness,
   ScreenFlashResult? flashResult,
 ) {
+  final uStr = stillLiveness.liveScore.toStringAsFixed(2);
+  final sfStr = stillLiveness.nnLiveScore != null
+      ? ', sf=${stillLiveness.nnLiveScore!.toStringAsFixed(2)}'
+      : '';
+
   if (!stillLiveness.isLive) {
-    return 'Liveness check failed (${stillLiveness.spoofType}). '
+    return 'Liveness check failed (${stillLiveness.spoofType}; u=$uStr$sfStr). '
         'Hold a real live face steadily in the oval.';
   }
 
-  if (flashResult == null) {
-    return 'Light reflection check missing. Please try again.';
+  if (flashResult == null || !flashResult.sufficientData) {
+    return 'Light reflection check incomplete — keep steady in the oval.';
   }
+
+  final dfStr = flashResult.deltaRB.toStringAsFixed(1);
 
   if (flashResult.oppositeShift) {
-    return flashResult.failureReason ??
-        'Screen replay detected (light shift mismatch).';
+    return 'Screen replay detected (df=$dfStr, u=$uStr$sfStr). Avoid screen playback.';
   }
 
-  if (!flashResult.passed) {
-    return flashResult.failureReason ??
-        'No live light reflection detected — raise screen brightness slightly.';
-  }
-
-  // Outdoors in bright sunlight where screen reflection washes out, require
-  // stronger neural anti-spoof agreement before accepting.
-  if (flashResult.brightAmbient && stillLiveness.uidaiAttempted) {
-    final confidentLive =
-        stillLiveness.liveScore >= 0.95 && stillLiveness.spoofReplayScore < 0.25;
-    if (!confidentLive) {
-      return 'Unclear liveness in bright glare. Move slightly into shade and retry.';
+  if (flashResult.brightAmbient) {
+    if (stillLiveness.uidaiAttempted && stillLiveness.liveScore < 0.95) {
+      return 'Unclear liveness in bright glare (u=$uStr). Move slightly into shade and retry.';
     }
+    return null;
   }
 
-  return null;
+  if (flashResult.passed) {
+    return null;
+  }
+
+  // In bright overhead indoor rooms or with dimmed phone brightness, screen
+  // reflection may sit near 0 noise floor (-0.4 .. +0.45). Allow pass only if
+  // BOTH neural anti-spoof models independently confirm live with high margin.
+  final dualNeuralStrong =
+      flashResult.deltaRB >= -0.4 &&
+      stillLiveness.uidaiAttempted &&
+      stillLiveness.liveScore >= 0.96 &&
+      (stillLiveness.nnLiveScore == null ||
+          (stillLiveness.nnLiveScore! >= 0.65 &&
+              stillLiveness.spoofReplayScore < 0.25));
+
+  if (dualNeuralStrong) {
+    return null;
+  }
+
+  return 'No live light reflection detected (df=$dfStr, u=$uStr$sfStr). '
+      'Raise screen brightness slightly and retry.';
 }
 
 /// Top guidance banner used on both registration and verification screens.

@@ -61,14 +61,17 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   bool _processing = false;
   List<List<double>>? _savedEmbeddings;
 
-  // Stream & screen-flash state
+  // Stream & screen-flash state (natural-light still checked first, then flash)
   bool _isStreamActive = false;
   bool _isProcessingFrame = false;
   bool _isCapturingStill = false;
+  bool _needsFlashBboxRefresh = false;
   LivenessStreamFeedback? _streamFeedback;
   ScreenFlashCoordinator? _flashCoordinator;
   FlashColor? _activeFlashColor;
   Rect? _lastFaceBbox;
+  LivenessResult? _pendingStillLiveness;
+  double? _pendingBestDist;
 
   // -----------------------------------------------------------------------
   // Lifecycle
@@ -90,7 +93,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       },
       onCompleted: (flashResult) {
         if (!mounted || _phase != _Phase.capturing) return;
-        _captureAfterFlash(flashResult);
+        _finalizeAfterFlash(flashResult);
       },
     );
     _init();
@@ -194,15 +197,42 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
           return;
         }
         final flashCoord = _flashCoordinator;
-        if (flashCoord != null && flashCoord.isActive && _lastFaceBbox != null) {
-          flashCoord.handleStreamFrame(
-            image,
-            lastFaceBbox: _lastFaceBbox!,
-            sensorOrientation: _cam!.description.sensorOrientation,
-          );
+        if (flashCoord != null && flashCoord.isActive) {
+          if (_needsFlashBboxRefresh && !_isProcessingFrame) {
+            _isProcessingFrame = true;
+            try {
+              final inputImage = LivenessDetector.inputImageFromCameraImage(
+                image: image,
+                camera: _cam!.description,
+              );
+              if (inputImage != null) {
+                final faces = await _faceDetector.processImage(inputImage);
+                if (faces.length == 1) {
+                  _lastFaceBbox = faces.first.boundingBox;
+                } else if (faces.length > 1) {
+                  _handleFailedAttempt(
+                    'Multiple faces detected during light check.',
+                  );
+                  return;
+                }
+                _needsFlashBboxRefresh = false;
+              }
+            } catch (_) {
+              _needsFlashBboxRefresh = false;
+            } finally {
+              _isProcessingFrame = false;
+            }
+          }
+          if (_lastFaceBbox != null && flashCoord.isActive) {
+            flashCoord.handleStreamFrame(
+              image,
+              lastFaceBbox: _lastFaceBbox!,
+              sensorOrientation: _cam!.description.sensorOrientation,
+            );
+          }
           return;
         }
-        if (_isProcessingFrame) return;
+        if (_pendingStillLiveness != null || _isProcessingFrame) return;
         _isProcessingFrame = true;
 
         try {
@@ -225,6 +255,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
           if (mounted &&
               _phase == _Phase.capturing &&
               !_isCapturingStill &&
+              _pendingStillLiveness == null &&
               !(flashCoord?.isActive ?? false)) {
             _lastFaceBbox = feedback.face?.boundingBox;
             setState(() {
@@ -232,13 +263,13 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
               _statusText = feedback.message;
             });
 
-            // Trigger randomized Red/Blue screen-flash reflection check once
-            // aligned; never bypass still anti-spoofing after flash completes.
+            // Step 1: Capture a clean untinted still photo first so UIDAI &
+            // SilentFace evaluate natural lighting before screen flash starts.
             if (!_processing &&
                 _lastFaceBbox != null &&
                 (feedback.passiveReady ||
                     feedback.status == LivenessStreamStatus.passed)) {
-              _startFlashCheck();
+              _captureNeutralStillAndVerify();
             }
           }
         } catch (e) {
@@ -266,29 +297,24 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   }
 
   // -----------------------------------------------------------------------
-  // Screen-Flash & Verification Execution
+  // Neutral Still Verification -> Post-Still Screen-Flash Reflection
   // -----------------------------------------------------------------------
 
-  void _startFlashCheck() {
-    if (_processing || _isCapturingStill) return;
-    final coord = _flashCoordinator;
-    if (coord == null || coord.isActive || _lastFaceBbox == null) return;
-    coord.start();
-  }
-
-  Future<void> _captureAfterFlash(ScreenFlashResult flashResult) async {
-    if (_processing || _isCapturingStill) return;
+  Future<void> _captureNeutralStillAndVerify() async {
+    if (_processing || _isCapturingStill || _pendingStillLiveness != null) {
+      return;
+    }
     if (!mounted || _cam == null || !_cam!.value.isInitialized) return;
 
     _isCapturingStill = true;
     setState(() {
       _processing = true;
       _activeFlashColor = null;
-      _statusText = 'Verifying liveness & identity…';
+      _statusText = 'Checking face & anti-spoofing…';
     });
 
     await _stopImageStream();
-    await Future.delayed(const Duration(milliseconds: 140));
+    await Future.delayed(const Duration(milliseconds: 120));
 
     if (!mounted || _cam == null || !_cam!.value.isInitialized) {
       _processing = false;
@@ -298,7 +324,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
     try {
       final xFile = await _cam!.takePicture();
-      await _verifyPictureFile(xFile, flashResult: flashResult);
+      await _verifyPictureFile(xFile);
     } catch (e) {
       _handleFailedAttempt('Capture error: ${_short(e)}');
     } finally {
@@ -309,7 +335,9 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   void _manualCaptureAndVerify() {
     if (_cam == null || !_cam!.value.isInitialized) return;
     if (_savedEmbeddings == null || _savedEmbeddings!.isEmpty) return;
-    if (_processing || _isCapturingStill) return;
+    if (_processing || _isCapturingStill || _pendingStillLiveness != null) {
+      return;
+    }
     if (_flashCoordinator?.isActive ?? false) return;
 
     if (_lastFaceBbox == null) {
@@ -318,13 +346,10 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       });
       return;
     }
-    _startFlashCheck();
+    _captureNeutralStillAndVerify();
   }
 
-  Future<void> _verifyPictureFile(
-    XFile xFile, {
-    required ScreenFlashResult flashResult,
-  }) async {
+  Future<void> _verifyPictureFile(XFile xFile) async {
     try {
       final bytes = await xFile.readAsBytes();
       final inputImage = InputImage.fromFilePath(xFile.path);
@@ -332,24 +357,17 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
       if (faces.isEmpty) {
         _handleFailedAttempt('No face detected during capture.');
-        try {
-          await File(xFile.path).delete();
-        } catch (_) {}
         return;
       }
 
       final rawImage = img.decodeImage(bytes);
       if (rawImage == null) {
         _handleFailedAttempt('Failed to process image.');
-        try {
-          await File(xFile.path).delete();
-        } catch (_) {}
         return;
       }
       final fullImage = img.bakeOrientation(rawImage);
       final rect = faces.first.boundingBox;
 
-      // Crop with 20% padding for robust embeddings
       final cropped = FaceRecognizer.cropFace(
         fullImage,
         bboxX: rect.left.toInt(),
@@ -359,7 +377,6 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         padding: 0.2,
       );
 
-      // Crop face strictly for lighting checks
       final faceOnly = FaceRecognizer.cropFace(
         fullImage,
         bboxX: rect.left.toInt(),
@@ -377,9 +394,6 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         _handleFailedAttempt(
           'Too dark (${avgBrightness.toStringAsFixed(0)}/255). Move to a well-lit area.',
         );
-        try {
-          await File(xFile.path).delete();
-        } catch (_) {}
         return;
       }
 
@@ -387,14 +401,11 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         _handleFailedAttempt(
           'Lighting is too uneven. Avoid direct side/backlight.',
         );
-        try {
-          await File(xFile.path).delete();
-        } catch (_) {}
         return;
       }
 
-      // Enforce BOTH neural anti-spoofing (UIDAI + SilentFace) AND live
-      // randomized Red/Blue screen reflection — never allow blink bypass.
+      // Enforce UIDAI + calibrated SilentFace on the clean neutral-lit still
+      // photo first — never allow blink bypass.
       final face = faces.first;
       final stillLiveness = _livenessDetector.check(
         fullImage,
@@ -408,17 +419,19 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         headEulerAngleZ: face.headEulerAngleZ,
       );
 
-      final livenessFailure =
-          evaluateCombinedLiveness(stillLiveness, flashResult);
-      if (livenessFailure != null) {
-        try {
-          await File(xFile.path).delete();
-        } catch (_) {}
-        _handleFailedAttempt(livenessFailure);
+      if (!stillLiveness.isLive) {
+        final uStr = stillLiveness.liveScore.toStringAsFixed(2);
+        final sfStr = stillLiveness.nnLiveScore != null
+            ? ', sf=${stillLiveness.nnLiveScore!.toStringAsFixed(2)}'
+            : '';
+        _handleFailedAttempt(
+          'Liveness check failed (${stillLiveness.spoofType}; u=$uStr$sfStr). '
+          'Hold a real live face steadily in the oval.',
+        );
         return;
       }
 
-      // Generate embedding and compare
+      // Verify identity before running the screen-flash video replay check.
       final embedding = _recognizer.getEmbedding(cropped);
       bool match = false;
       double bestDist = 999.0;
@@ -435,31 +448,91 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         }
       }
 
-      try {
-        await File(xFile.path).delete();
-      } catch (_) {}
-
-      if (match) {
-        setState(() {
-          _matched = true;
-          _phase = _Phase.result;
-          _statusText =
-              '✅ Face verified! (distance: ${bestDist.toStringAsFixed(2)})';
-        });
-        await Future.delayed(const Duration(seconds: 2));
-        if (mounted) Navigator.of(context).pop(true);
-      } else {
+      if (!match) {
         _handleFailedAttempt(
           'Face does not match (distance: ${bestDist.toStringAsFixed(2)}).',
         );
+        return;
       }
+
+      // Step 2: Run Red-Orange/Cyan screen-flash reflection over live stream.
+      await _beginPostStillFlashCheck(
+        stillLiveness: stillLiveness,
+        bestDist: bestDist,
+      );
     } catch (e) {
       _handleFailedAttempt('Error: ${_short(e)}');
+    } finally {
+      try {
+        await File(xFile.path).delete();
+      } catch (_) {}
     }
+  }
+
+  Future<void> _beginPostStillFlashCheck({
+    required LivenessResult stillLiveness,
+    required double bestDist,
+  }) async {
+    if (!mounted || _phase != _Phase.capturing || _cam == null) return;
+
+    _pendingStillLiveness = stillLiveness;
+    _pendingBestDist = bestDist;
+    _needsFlashBboxRefresh = true;
+    setState(() {
+      _processing = false;
+      _isCapturingStill = false;
+      _statusText = 'Identity matched — starting live light check…';
+    });
+
+    await _startImageStream();
+    if (!mounted || _phase != _Phase.capturing || !_isStreamActive) {
+      _handleFailedAttempt('Could not start light check stream. Try again.');
+      return;
+    }
+    _flashCoordinator?.start();
+  }
+
+  Future<void> _finalizeAfterFlash(ScreenFlashResult flashResult) async {
+    final pendingStill = _pendingStillLiveness;
+    final bestDist = _pendingBestDist ?? 0.0;
+    _pendingStillLiveness = null;
+    _pendingBestDist = null;
+
+    setState(() {
+      _processing = true;
+      _activeFlashColor = null;
+      _statusText = 'Evaluating light reflection…';
+    });
+
+    await _stopImageStream();
+
+    if (pendingStill == null) {
+      _handleFailedAttempt('Verification state reset. Please try again.');
+      return;
+    }
+
+    final failure = evaluateCombinedLiveness(pendingStill, flashResult);
+    if (failure != null) {
+      _handleFailedAttempt(failure);
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _matched = true;
+      _phase = _Phase.result;
+      _statusText =
+          '✅ Face verified! (distance: ${bestDist.toStringAsFixed(2)})';
+    });
+    await Future.delayed(const Duration(seconds: 2));
+    if (mounted) Navigator.of(context).pop(true);
   }
 
   void _handleFailedAttempt(String message) {
     _flashCoordinator?.cancel();
+    _pendingStillLiveness = null;
+    _pendingBestDist = null;
+    _needsFlashBboxRefresh = false;
     _retriesLeft--;
     if (_retriesLeft <= 0) {
       setState(() {
@@ -673,6 +746,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
                   width: double.infinity,
                   child: FilledButton.icon(
                     onPressed: (_processing ||
+                            _pendingStillLiveness != null ||
                             (_flashCoordinator?.isActive ?? false))
                         ? null
                         : _manualCaptureAndVerify,
@@ -687,7 +761,8 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
                           )
                         : const Icon(Icons.face_rounded),
                     label: Text(
-                      (_flashCoordinator?.isActive ?? false)
+                      (_flashCoordinator?.isActive ?? false) ||
+                              _pendingStillLiveness != null
                           ? 'Checking Light…'
                           : (_processing ? 'Verifying…' : 'Scan Face Manually'),
                     ),
