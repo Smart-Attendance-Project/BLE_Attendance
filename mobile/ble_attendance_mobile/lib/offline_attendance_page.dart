@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'app_notice.dart';
+
 
 enum AttendanceFilter { all, present, absent }
 
@@ -122,11 +124,12 @@ class _OfflineAttendanceDetailsPageState
       Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Upload failed: $e'),
-          backgroundColor: Colors.red,
-        ),
+      showAppNotice(
+        context,
+        title: 'Upload Failed',
+        message: 'Upload failed: $e',
+        kind: AppNoticeKind.error,
+        bottomOffset: 88,
       );
     } finally {
       if (mounted) setState(() => _uploading = false);

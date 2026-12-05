@@ -14,6 +14,7 @@ import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'app_notice.dart';
 import 'face_registration_page.dart';
 import 'face_verification_dialog.dart';
 import 'offline_attendance_page.dart';
@@ -285,9 +286,13 @@ class _LoginPageState extends State<LoginPage> {
       if (!mounted) return;
       final friendly = _friendlyError(error);
       setState(() => _inlineError = friendly);
-      ScaffoldMessenger.of(
+      showAppNotice(
         context,
-      ).showSnackBar(SnackBar(content: Text(friendly)));
+        title: 'Sign In Failed',
+        message: friendly,
+        kind: AppNoticeKind.error,
+        bottomOffset: 24,
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -807,14 +812,13 @@ class _TeacherPageState extends State<TeacherPage>
       },
       onAutoUploadSuccess: (uploadedCount) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Uploaded $uploadedCount offline attendance session'
-              '${uploadedCount > 1 ? 's' : ''} ✓',
-            ),
-            backgroundColor: Colors.green,
-          ),
+        showAppNotice(
+          context,
+          title: 'Synced to Server',
+          message:
+              'Uploaded $uploadedCount offline attendance session${uploadedCount > 1 ? 's' : ''}.',
+          kind: AppNoticeKind.success,
+          bottomOffset: 98,
         );
       },
     );
@@ -1329,16 +1333,21 @@ class _TeacherPageState extends State<TeacherPage>
     try {
       await _pendingSyncController.runManualUpload(session);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Attendance uploaded successfully ✓'),
-          backgroundColor: Colors.green,
-        ),
+      showAppNotice(
+        context,
+        title: 'Attendance Uploaded',
+        message: 'Attendance uploaded successfully.',
+        kind: AppNoticeKind.success,
+        bottomOffset: _sessionId == null ? 98 : 86,
       );
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Upload failed: ${_friendlyError(error)}')),
+      showAppNotice(
+        context,
+        title: 'Upload Failed',
+        message: _friendlyError(error),
+        kind: AppNoticeKind.error,
+        bottomOffset: _sessionId == null ? 98 : 86,
       );
       rethrow;
     } finally {
@@ -1405,9 +1414,13 @@ class _TeacherPageState extends State<TeacherPage>
 
   Future<void> _startSession() async {
     if (_selectedSlot == null) {
-      ScaffoldMessenger.of(
+      showAppNotice(
         context,
-      ).showSnackBar(const SnackBar(content: Text('Select a class first')));
+        title: 'No Class Selected',
+        message: 'Select a class from your schedule first.',
+        kind: AppNoticeKind.warning,
+        bottomOffset: 102,
+      );
       return;
     }
     setState(() => _loading = true);
@@ -1474,9 +1487,13 @@ class _TeacherPageState extends State<TeacherPage>
       _startBackgroundServerSync(subjectName, assignmentId);
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showAppNotice(
         context,
-      ).showSnackBar(SnackBar(content: Text(_friendlyError(error))));
+        title: 'Could Not Start Session',
+        message: _friendlyError(error),
+        kind: AppNoticeKind.error,
+        bottomOffset: 102,
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -2015,14 +2032,14 @@ class _TeacherPageState extends State<TeacherPage>
           startedAt: _sessionStartedAt,
         );
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
+          showAppNotice(
+            context,
+            title: 'Saved Locally',
+            message:
                 'Session ended offline. Saved locally — will auto-upload when online.',
-              ),
-              duration: Duration(seconds: 5),
-              backgroundColor: Colors.orange,
-            ),
+            kind: AppNoticeKind.warning,
+            duration: const Duration(seconds: 5),
+            bottomOffset: 102,
           );
         }
       } else if (decisions.isNotEmpty) {
@@ -2040,14 +2057,14 @@ class _TeacherPageState extends State<TeacherPage>
             startedAt: _sessionStartedAt,
           );
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
+            showAppNotice(
+              context,
+              title: 'Saved Locally',
+              message:
                   'Network error — saved locally. Will auto-upload when online.',
-                ),
-                duration: Duration(seconds: 5),
-                backgroundColor: Colors.orange,
-              ),
+              kind: AppNoticeKind.warning,
+              duration: const Duration(seconds: 5),
+              bottomOffset: 102,
             );
           }
         }
@@ -2067,13 +2084,13 @@ class _TeacherPageState extends State<TeacherPage>
           );
         } on DioException catch (e) {
           if (e.response?.statusCode != 404 && mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  'Attendance saved, but failed to close session on server: '
-                  '${_friendlyError(e)}',
-                ),
-              ),
+            showAppNotice(
+              context,
+              title: 'Partial Sync',
+              message:
+                  'Attendance saved, but failed to close session on server: ${_friendlyError(e)}',
+              kind: AppNoticeKind.warning,
+              bottomOffset: 102,
             );
           }
         }
@@ -2091,9 +2108,13 @@ class _TeacherPageState extends State<TeacherPage>
       }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppNotice(
           context,
-        ).showSnackBar(SnackBar(content: Text(_friendlyError(error))));
+          title: 'End Session Error',
+          message: _friendlyError(error),
+          kind: AppNoticeKind.error,
+          bottomOffset: 86,
+        );
       }
     } finally {
       await endBeaconHold;
@@ -2272,8 +2293,12 @@ class _TeacherPageState extends State<TeacherPage>
     await _updateTeacherAdvertisingPayload(subjectName);
 
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Finalization opened for students.')),
+      showAppNotice(
+        context,
+        title: 'Finalization Opened',
+        message: 'Finalization opened for students.',
+        kind: AppNoticeKind.success,
+        bottomOffset: 86,
       );
     }
 
@@ -2286,6 +2311,7 @@ class _TeacherPageState extends State<TeacherPage>
   }
 
   Future<void> _logout() async {
+    dismissCurrentAppNotice();
     _pendingSyncController.dispose();
     _refreshTimer?.cancel();
     _sessionActiveTimer?.cancel();
@@ -3775,10 +3801,12 @@ class _StudentPageState extends State<StudentPage>
           _blePermissionsGranted = false;
           _scanError = 'Nearby devices permission denied.';
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Bluetooth permissions are required for scanning.'),
-          ),
+        showAppNotice(
+          context,
+          title: 'Bluetooth Required',
+          message: 'Bluetooth permissions are required for scanning.',
+          kind: AppNoticeKind.warning,
+          bottomOffset: _biometricDone ? 24 : 86,
         );
       }
       return;
@@ -4162,10 +4190,12 @@ class _StudentPageState extends State<StudentPage>
     final camStatus = await Permission.camera.request();
     if (!camStatus.isGranted) {
       if (!mounted) return false;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Camera permission is required for face verification.'),
-        ),
+      showAppNotice(
+        context,
+        title: 'Camera Required',
+        message: 'Camera permission is required for face verification.',
+        kind: AppNoticeKind.warning,
+        bottomOffset: _biometricDone ? 24 : 86,
       );
       return false;
     }
@@ -4190,10 +4220,12 @@ class _StudentPageState extends State<StudentPage>
 
   Future<void> _finalizeWithBiometric() async {
     if (!_finalizationOpen) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Teacher has not opened finalization yet.'),
-        ),
+      showAppNotice(
+        context,
+        title: 'Please Wait',
+        message: 'Teacher has not opened finalization yet.',
+        kind: AppNoticeKind.info,
+        bottomOffset: _biometricDone ? 24 : 86,
       );
       return;
     }
@@ -4220,10 +4252,12 @@ class _StudentPageState extends State<StudentPage>
           !_finalizationOpen ||
           _activeSessionTag != targetSessionTag ||
           _currentClassDivisionId != targetDivisionId) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Session ended before face verification completed.'),
-          ),
+        showAppNotice(
+          context,
+          title: 'Session Ended',
+          message: 'Session ended before face verification completed.',
+          kind: AppNoticeKind.warning,
+          bottomOffset: 86,
         );
         return;
       }
@@ -4233,21 +4267,23 @@ class _StudentPageState extends State<StudentPage>
       await _updateStudentAdvertising();
 
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('✅ Face verified — your presence is recorded'),
-          backgroundColor: Color(0xFF16A34A),
-          duration: Duration(seconds: 4),
-        ),
+      showAppNotice(
+        context,
+        title: 'Attendance Verified',
+        message: 'Face verified — your presence is recorded.',
+        kind: AppNoticeKind.success,
+        duration: const Duration(seconds: 4),
+        bottomOffset: 24,
       );
     } else if (verified == false) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('❌ Face verification failed'),
-          backgroundColor: Color(0xFFDC2626),
-          duration: Duration(seconds: 4),
-        ),
+      showAppNotice(
+        context,
+        title: 'Verification Failed',
+        message: 'Face verification failed. Please try again.',
+        kind: AppNoticeKind.error,
+        duration: const Duration(seconds: 4),
+        bottomOffset: 86,
       );
     }
   }
@@ -4257,8 +4293,12 @@ class _StudentPageState extends State<StudentPage>
     final camStatus = await Permission.camera.request();
     if (!camStatus.isGranted) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Camera permission is required.')),
+      showAppNotice(
+        context,
+        title: 'Camera Required',
+        message: 'Camera permission is required.',
+        kind: AppNoticeKind.warning,
+        bottomOffset: _biometricDone ? 24 : 86,
       );
       return;
     }
@@ -4276,13 +4316,18 @@ class _StudentPageState extends State<StudentPage>
     );
     if (registered == true && mounted) {
       setState(() => _faceRegistered = true);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Face re-registered successfully.')),
+      showAppNotice(
+        context,
+        title: 'Face ID Updated',
+        message: 'Face re-registered successfully.',
+        kind: AppNoticeKind.success,
+        bottomOffset: _biometricDone ? 24 : 86,
       );
     }
   }
 
   Future<void> _logout() async {
+    dismissCurrentAppNotice();
     _scanRetryTimer?.cancel();
     _scanCycleTimer?.cancel();
     _proximityDebounceTimer?.cancel();
@@ -4368,10 +4413,12 @@ class _StudentPageState extends State<StudentPage>
                   await widget.api.changePassword(oldCtrl.text, newCtrl.text);
                   if (ctx.mounted) Navigator.pop(ctx);
                   if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Password changed successfully'),
-                      ),
+                    showAppNotice(
+                      context,
+                      title: 'Password Updated',
+                      message: 'Password changed successfully.',
+                      kind: AppNoticeKind.success,
+                      bottomOffset: _biometricDone ? 24 : 86,
                     );
                   }
                 } catch (e) {
@@ -4386,7 +4433,6 @@ class _StudentPageState extends State<StudentPage>
     );
   }
 
-  @override
   @override
   Widget build(BuildContext context) {
     final hasLecture = _lectureDetected || _subject != null;
@@ -4441,11 +4487,13 @@ class _StudentPageState extends State<StudentPage>
             onPressed: () {
               _loadFaceRegistrationStatus();
               _startScan();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('Scanning for teacher beacon...'),
-                  duration: Duration(seconds: 2),
-                ),
+              showAppNotice(
+                context,
+                title: 'Scanning Nearby',
+                message: 'Scanning for teacher beacon...',
+                kind: AppNoticeKind.info,
+                duration: const Duration(seconds: 2),
+                bottomOffset: _biometricDone ? 24 : 86,
               );
             },
             icon: const Icon(Icons.refresh_rounded, color: kNavyPrimary),
