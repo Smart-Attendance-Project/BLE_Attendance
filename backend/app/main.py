@@ -44,7 +44,7 @@ from app.schemas import (
     AttendanceOverrideIn, AttendanceStudentSummary, BatchDetectionIn,
     BatchIn, BatchOut, BranchIn, BranchOut, CreateAdminIn, CreateStudentIn,
     CreateTeacherIn, DetectionIn, DivisionIn, DivisionOut, DivisionStudentIn,
-    LoginRequest, RegisterRequest, ScheduleSlotIn, ScheduleSlotOut,
+    LoginRequest, OfflineSessionSyncRequest, RegisterRequest, ScheduleSlotIn, ScheduleSlotOut,
     SemesterIn, SemesterOut, SessionAttendanceSummary, SessionCreateRequest,
     SessionOut, SubjectIn, SubjectOut, TokenResponse, UserOut,
 )
@@ -1077,6 +1077,77 @@ def admin_override_attendance(session_id: str, payload: AttendanceOverrideIn,
                          biometric_verified=att.biometric_verified)
 
 
+def _apply_batch_attendance_decisions(
+    db: Session,
+    session: LectureSession,
+    payload: list[dict],
+    *,
+    override_reason: str,
+) -> int:
+    """Persist final attendance decisions for enrolled students in one session."""
+    student_ids = [
+        item["student_id"]
+        for item in payload
+        if isinstance(item, dict) and item.get("student_id")
+    ]
+    if not student_ids:
+        return 0
+
+    students = db.execute(select(User).where(User.student_id.in_(student_ids))).scalars().all()
+    user_map = {u.student_id: u for u in students}
+
+    assignment = session.assignment or (
+        db.get(TeacherAssignment, session.assignment_id)
+        if session.assignment_id is not None
+        else None
+    )
+    enrolled_user_ids: set[str] = set()
+    if assignment:
+        enrolled_q = select(DivisionStudent.student_user_id).where(
+            DivisionStudent.division_id == assignment.division_id
+        )
+        if assignment.batch_id:
+            enrolled_q = enrolled_q.where(DivisionStudent.batch_id == assignment.batch_id)
+        enrolled_user_ids = set(db.execute(enrolled_q).scalars().all())
+
+    existing_att = {
+        att.student_user_id: att
+        for att in db.execute(select(Attendance).where(Attendance.session_id == session.id)).scalars().all()
+    }
+
+    updated = 0
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        s_id = item.get("student_id")
+        user = user_map.get(s_id)
+        if not user:
+            continue
+        if assignment and user.id not in enrolled_user_ids:
+            continue
+
+        att = existing_att.get(user.id)
+        if att is None:
+            att = Attendance(
+                session_id=session.id,
+                student_user_id=user.id,
+                presence_ratio=0.0,
+                biometric_verified=False,
+            )
+            db.add(att)
+            existing_att[user.id] = att
+
+        is_pres = bool(item.get("is_present", False))
+        if "verified" in item and item["verified"] is not None:
+            att.biometric_verified = bool(item["verified"])
+        att.is_present = is_pres
+        att.presence_ratio = 1.0 if is_pres else 0.0
+        att.overridden_by_teacher = True
+        att.override_reason = override_reason
+        updated += 1
+    return updated
+
+
 @app.post("/teacher/sessions/{session_id}/attendance/batch-submit")
 def batch_submit_attendance(
     session_id: str,
@@ -1089,60 +1160,79 @@ def batch_submit_attendance(
     if session.attendance_locked:
         raise HTTPException(status_code=409, detail="Attendance is locked")
 
-    student_ids = [item["student_id"] for item in payload if isinstance(item, dict) and "student_id" in item]
-    if not student_ids:
-        return {"message": "0 attendance records saved"}
-
-    # 1. Fetch all matching students in one query
-    students = db.execute(select(User).where(User.student_id.in_(student_ids))).scalars().all()
-    user_map = {u.student_id: u for u in students}
-
-    # 2. Check enrollment in one query
-    assignment = session.assignment
-    enrolled_user_ids = set()
-    if assignment:
-        enrolled_q = select(DivisionStudent.student_user_id).where(
-            DivisionStudent.division_id == assignment.division_id
-        )
-        if assignment.batch_id:
-            enrolled_q = enrolled_q.where(DivisionStudent.batch_id == assignment.batch_id)
-        enrolled_user_ids = set(db.execute(enrolled_q).scalars().all())
-
-    # 3. Fetch all existing attendance records in one query
-    existing_att = {
-        att.student_user_id: att
-        for att in db.execute(select(Attendance).where(Attendance.session_id == session_id)).scalars().all()
-    }
-
-    updated = 0
-    for item in payload:
-        s_id = item.get("student_id")
-        user = user_map.get(s_id)
-        if not user:
-            continue
-        if assignment and user.id not in enrolled_user_ids:
-            continue
-
-        att = existing_att.get(user.id)
-        if att is None:
-            att = Attendance(
-                session_id=session_id, student_user_id=user.id,
-                presence_ratio=0.0, biometric_verified=False,
-            )
-            db.add(att)
-            existing_att[user.id] = att
-
-        is_pres = bool(item.get("is_present", False))
-        if "verified" in item:
-            att.biometric_verified = bool(item.get("verified"))
-        att.is_present = is_pres
-        att.presence_ratio = 1.0 if is_pres else 0.0
-        att.overridden_by_teacher = True
-        att.override_reason = "BLE batch submit"
-        updated += 1
-
+    updated = _apply_batch_attendance_decisions(
+        db,
+        session,
+        payload,
+        override_reason="BLE batch submit",
+    )
     db.commit()
     return {"message": f"{updated} attendance records saved"}
+
+
+@app.post("/teacher/sessions/offline-sync", response_model=SessionOut)
+def offline_sync_session(
+    payload: OfflineSessionSyncRequest,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_role(UserRole.teacher)),
+):
+    """Atomically store an ended offline session (is_active=False) and its attendance."""
+    assignment = db.get(TeacherAssignment, payload.assignment_id)
+    if not assignment or assignment.teacher_user_id != teacher.id:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+
+    starts_at = _to_naive_utc(payload.starts_at) or datetime.utcnow()
+    ends_at = _to_naive_utc(payload.ends_at) or datetime.utcnow()
+    if ends_at < starts_at:
+        ends_at = starts_at
+
+    session = None
+    if payload.starts_at is not None:
+        session = db.scalar(
+            select(LectureSession).where(
+                and_(
+                    LectureSession.teacher_user_id == teacher.id,
+                    LectureSession.assignment_id == payload.assignment_id,
+                    LectureSession.starts_at == starts_at,
+                    LectureSession.is_active.is_(False),
+                )
+            )
+        )
+
+    if session is not None:
+        if session.attendance_locked:
+            raise HTTPException(status_code=409, detail="Attendance is locked")
+        session.subject = payload.subject
+        session.ends_at = ends_at
+    else:
+        session = LectureSession(
+            subject=payload.subject,
+            teacher_user_id=teacher.id,
+            token=secrets.token_hex(8),
+            assignment_id=payload.assignment_id,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            is_active=False,
+            finalization_open=False,
+        )
+        db.add(session)
+        db.flush()
+
+    decisions = [
+        d.model_dump() if hasattr(d, "model_dump") else dict(d)
+        for d in payload.decisions
+    ]
+    if decisions:
+        _apply_batch_attendance_decisions(
+            db,
+            session,
+            decisions,
+            override_reason="BLE offline batch submit",
+        )
+
+    db.commit()
+    db.refresh(session)
+    return _session_out(session)
 
 
 @app.get("/teacher/me/schedule/today/slots")

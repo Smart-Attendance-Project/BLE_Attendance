@@ -14,13 +14,20 @@ from app.main import (
     end_session,
     get_active_session,
     login,
+    offline_sync_session,
     start_session,
     submit_detection_batch,
     teacher_today_schedule,
     teacher_today_slots_mobile,
 )
 from app.models import Attendance, Detection, ScheduleSlot, Session as LectureSession
-from app.schemas import BatchDetectionIn, LoginRequest, SessionCreateRequest
+from app.schemas import (
+    BatchDetectionIn,
+    LoginRequest,
+    OfflineDecisionIn,
+    OfflineSessionSyncRequest,
+    SessionCreateRequest,
+)
 from app.services import upsert_attendance
 from tests.conftest import make_session
 
@@ -575,3 +582,110 @@ def test_mobile_today_slots_includes_batch_scoped_roster(world, db):
     assert world["other_division_student"].student_id not in lecture_ids
 
     assert batch_ids == {world["batch_a_student"].student_id}
+
+
+def test_offline_sync_creates_inactive_session_and_is_idempotent(world, db):
+    start_ts = datetime(2026, 12, 5, 4, 30, 0, tzinfo=timezone.utc)
+    end_ts = datetime(2026, 12, 5, 5, 25, 0, tzinfo=timezone.utc)
+
+    # First offline sync: creates already-ended (is_active=False) session + attendance
+    synced = offline_sync_session(
+        payload=OfflineSessionSyncRequest(
+            subject="Algorithms",
+            assignment_id=world["lecture_assignment"].id,
+            starts_at=start_ts,
+            ends_at=end_ts,
+            decisions=[
+                OfflineDecisionIn(
+                    student_id=world["in_range"].student_id,
+                    is_present=True,
+                    verified=True,
+                ),
+                OfflineDecisionIn(
+                    student_id=world["out_of_range"].student_id,
+                    is_present=False,
+                    verified=False,
+                ),
+                # Unenrolled student from another division must be ignored
+                OfflineDecisionIn(
+                    student_id=world["other_division_student"].student_id,
+                    is_present=True,
+                    verified=True,
+                ),
+            ],
+        ),
+        db=db,
+        teacher=world["teacher"],
+    )
+
+    assert synced.is_active is False
+    assert synced.finalization_open is False
+    assert synced.starts_at == start_ts.replace(tzinfo=None)
+    assert synced.ends_at == end_ts.replace(tzinfo=None)
+
+    # Must NEVER show up as an active session (so mobile polling won't launch a live class)
+    with pytest.raises(HTTPException) as exc:
+        get_active_session(db=db, current_user=world["teacher"])
+    assert exc.value.status_code == 404
+
+    summary = _build_summary(
+        db,
+        db.get(LectureSession, synced.id),
+    )
+    by_sid = {r.student_id: r for r in summary.records}
+    assert by_sid[world["in_range"].student_id].is_present is True
+    assert by_sid[world["in_range"].student_id].biometric_verified is True
+    assert by_sid[world["out_of_range"].student_id].is_present is False
+    assert world["other_division_student"].student_id not in by_sid
+
+    # Idempotent retry for same (assignment_id, starts_at) updates existing row rather than duplicating
+    retried = offline_sync_session(
+        payload=OfflineSessionSyncRequest(
+            subject="Algorithms",
+            assignment_id=world["lecture_assignment"].id,
+            starts_at=start_ts,
+            ends_at=end_ts,
+            decisions=[
+                OfflineDecisionIn(
+                    student_id=world["out_of_range"].student_id,
+                    is_present=True,
+                    verified=True,
+                ),
+            ],
+        ),
+        db=db,
+        teacher=world["teacher"],
+    )
+    assert retried.id == synced.id
+    assert db.query(LectureSession).filter(LectureSession.teacher_user_id == world["teacher"].id).count() == 1
+
+    # Simultaneous live session does NOT block syncing another offline class
+    live = start_session(
+        payload=SessionCreateRequest(
+            subject="Live Class",
+            assignment_id=world["lecture_assignment"].id,
+        ),
+        db=db,
+        teacher=world["teacher"],
+    )
+    assert live.is_active is True
+
+    second_synced = offline_sync_session(
+        payload=OfflineSessionSyncRequest(
+            subject="Earlier Offline Lab",
+            assignment_id=world["batch_assignment"].id,
+            starts_at=start_ts - timedelta(hours=2),
+            ends_at=end_ts - timedelta(hours=2),
+            decisions=[
+                OfflineDecisionIn(
+                    student_id=world["batch_a_student"].student_id,
+                    is_present=True,
+                    verified=True,
+                ),
+            ],
+        ),
+        db=db,
+        teacher=world["teacher"],
+    )
+    assert second_synced.is_active is False
+    assert get_active_session(db=db, current_user=world["teacher"]).id == live.id

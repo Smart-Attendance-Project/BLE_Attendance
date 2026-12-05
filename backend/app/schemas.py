@@ -53,6 +53,20 @@ class SessionCreateRequest(BaseModel):
     starts_at: Optional[datetime] = None
 
 
+class OfflineDecisionIn(BaseModel):
+    student_id: str
+    is_present: bool = False
+    verified: Optional[bool] = None
+
+
+class OfflineSessionSyncRequest(BaseModel):
+    subject: str = Field(min_length=2, max_length=120)
+    assignment_id: int
+    starts_at: Optional[datetime] = None
+    ends_at: Optional[datetime] = None
+    decisions: list[OfflineDecisionIn] = Field(default_factory=list)
+
+
 class SessionOut(BaseModel):
     id: str
     subject: str
