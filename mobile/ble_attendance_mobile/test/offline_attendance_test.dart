@@ -53,9 +53,10 @@ void main() {
         ),
       );
 
-      // Verify subject, student count, and date are displayed
+      // Verify subject, student count, turnout summary, and date are displayed
       expect(find.text('Database Management'), findsOneWidget);
       expect(find.text('3 students'), findsOneWidget);
+      expect(find.text('2 Present \u00B7 1 Absent'), findsOneWidget);
       expect(find.textContaining('Date: 2026-11-04'), findsOneWidget);
 
       // Session ID and obsolete banner message must not appear
@@ -140,6 +141,7 @@ void main() {
 
       expect(find.text('Database Management'), findsNothing);
       expect(find.text('All Attendance Uploaded'), findsOneWidget);
+      expect(find.text('Back to Dashboard'), findsOneWidget);
 
       notifier.dispose();
     });
@@ -221,9 +223,30 @@ void main() {
       expect(find.text('25CE002'), findsOneWidget);
       expect(find.text('25CE003'), findsOneWidget);
       expect(find.byIcon(Icons.file_download_outlined), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
       // Internal session ID must remain hidden from details page
       expect(find.text('Offline Record'), findsOneWidget);
       expect(find.textContaining('offline-1730745600000'), findsNothing);
+
+      // Verify roll/name search filtering
+      await tester.enterText(find.byType(TextField), '25CE002');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(ListView),
+          matching: find.text('25CE002'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Student Two'), findsOneWidget);
+      expect(find.text('25CE001'), findsNothing);
+      expect(find.text('25CE003'), findsNothing);
+
+      await tester.enterText(find.byType(TextField), '');
+      await tester.pumpAndSettle();
+      expect(find.text('25CE001'), findsOneWidget);
+      expect(find.text('25CE002'), findsOneWidget);
+      expect(find.text('25CE003'), findsOneWidget);
     });
   });
 
@@ -348,6 +371,7 @@ void main() {
       );
 
       final manualFuture = controller.runManualUpload(pending.first);
+      expect(controller.hasActiveUploads, isTrue);
       // Background sync kicks in while manual upload is still in flight
       final bgFuture = controller.syncNow();
 
@@ -357,9 +381,83 @@ void main() {
 
       expect(uploadCount, 1);
       expect(pending, isEmpty);
+      expect(controller.hasActiveUploads, isFalse);
       expect(controller.isTimerActive, isFalse);
 
       controller.dispose();
+    });
+
+    test('shouldBlockActiveSessionRecovery prevents reviving offline-sync sessions',
+        () {
+      expect(
+        shouldBlockActiveSessionRecovery(
+          currentSessionId: null,
+          hasActivePendingUploads: true,
+          candidateSessionId: 'srv-1',
+          pendingSessions: const [],
+          offlineSyncServerIds: const {},
+        ),
+        isTrue,
+      );
+      expect(
+        shouldBlockActiveSessionRecovery(
+          currentSessionId: null,
+          hasActivePendingUploads: false,
+          candidateSessionId: 'srv-offline-1',
+          pendingSessions: const [],
+          offlineSyncServerIds: const {'srv-offline-1'},
+        ),
+        isTrue,
+      );
+      expect(
+        shouldBlockActiveSessionRecovery(
+          currentSessionId: null,
+          hasActivePendingUploads: false,
+          candidateSessionId: 'srv-queued',
+          pendingSessions: const [
+            {'sessionId': 'srv-queued', 'subject': 'DBMS'},
+          ],
+          offlineSyncServerIds: const {},
+        ),
+        isTrue,
+      );
+      expect(
+        shouldBlockActiveSessionRecovery(
+          currentSessionId: null,
+          hasActivePendingUploads: false,
+          candidateSessionId: 'srv-real-live',
+          pendingSessions: const [
+            {'sessionId': 'offline-123', 'subject': 'DBMS'},
+          ],
+          offlineSyncServerIds: const {'srv-offline-1'},
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('Persistent Local Roster Merge Tests', () {
+    test('sanitizeAndMergeRoster preserves real names over bare IDs or placeholders',
+        () {
+      final merged = sanitizeAndMergeRoster(
+        {
+          '25CE001': 'Aarav Shah',
+          '25CE002': '25CE002',
+        },
+        {
+          '25CE001': 'Student 25CE001',
+          '25CE002': 'Diya Patel',
+          '25CE003': '25CE003',
+        },
+      );
+
+      expect(merged, {
+        '25CE001': 'Aarav Shah',
+        '25CE002': 'Diya Patel',
+        '25CE003': '25CE003',
+      });
+      expect(rosterScopeKey(4, null), 'd:4:b:0');
+      expect(rosterScopeKey(4, 2), 'd:4:b:2');
     });
   });
 }
