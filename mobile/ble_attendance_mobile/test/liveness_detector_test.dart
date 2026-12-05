@@ -1,5 +1,7 @@
+import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:ble_attendance_mobile/ml/face_capture_overlay.dart';
 import 'package:ble_attendance_mobile/ml/liveness_detector.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
@@ -229,6 +231,289 @@ void main() {
       );
       expect(liveResult.isLive, isTrue);
       expect(liveResult.spoofType, 'live');
+    });
+  });
+
+  group('ScreenFlashAnalyzer & combined liveness enforcement', () {
+    List<RawImagePlane> makeNv21Planes({
+      required int width,
+      required int height,
+      required int r,
+      required int g,
+      required int b,
+    }) {
+      final yVal = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0, 255);
+      final uVal = (128 + 0.564 * (b - yVal)).round().clamp(0, 255);
+      final vVal = (128 + 0.713 * (r - yVal)).round().clamp(0, 255);
+
+      final bytes = Uint8List(width * height + (width * height) ~/ 2);
+      bytes.fillRange(0, width * height, yVal);
+      for (int i = width * height; i < bytes.length; i += 2) {
+        bytes[i] = vVal;
+        bytes[i + 1] = uVal;
+      }
+      return [
+        RawImagePlane(bytes: bytes, bytesPerRow: width, bytesPerPixel: 1),
+      ];
+    }
+
+    List<RawImagePlane> makeBgraPlanes({
+      required int width,
+      required int height,
+      required int r,
+      required int g,
+      required int b,
+    }) {
+      final bytes = Uint8List(width * height * 4);
+      for (int i = 0; i < bytes.length; i += 4) {
+        bytes[i] = b;
+        bytes[i + 1] = g;
+        bytes[i + 2] = r;
+        bytes[i + 3] = 255;
+      }
+      return [
+        RawImagePlane(bytes: bytes, bytesPerRow: width * 4, bytesPerPixel: 4),
+      ];
+    }
+
+    List<RawImagePlane> makeYuv420Planes({
+      required int width,
+      required int height,
+      required int r,
+      required int g,
+      required int b,
+    }) {
+      final yVal = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0, 255);
+      final uVal = (128 + 0.564 * (b - yVal)).round().clamp(0, 255);
+      final vVal = (128 + 0.713 * (r - yVal)).round().clamp(0, 255);
+
+      final yBytes = Uint8List(width * height)..fillRange(0, width * height, yVal);
+      final uvLen = (width ~/ 2) * (height ~/ 2);
+      final uBytes = Uint8List(uvLen)..fillRange(0, uvLen, uVal);
+      final vBytes = Uint8List(uvLen)..fillRange(0, uvLen, vVal);
+      return [
+        RawImagePlane(bytes: yBytes, bytesPerRow: width, bytesPerPixel: 1),
+        RawImagePlane(bytes: uBytes, bytesPerRow: width ~/ 2, bytesPerPixel: 1),
+        RawImagePlane(bytes: vBytes, bytesPerRow: width ~/ 2, bytesPerPixel: 1),
+      ];
+    }
+
+    test('passes genuine skin Red/Blue reflection in both random sequences (NV21 270deg)', () {
+      const uprightBox = Rect.fromLTWH(40, 60, 120, 160);
+      final redSample = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: makeNv21Planes(width: 320, height: 240, r: 165, g: 120, b: 105),
+        imageWidth: 320,
+        imageHeight: 240,
+        isBgra: false,
+        uprightBbox: uprightBox,
+        sensorOrientation: 270,
+      )!;
+      final blueSample = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: makeNv21Planes(width: 320, height: 240, r: 125, g: 120, b: 155),
+        imageWidth: 320,
+        imageHeight: 240,
+        isBgra: false,
+        uprightBbox: uprightBox,
+        sensorOrientation: 270,
+      )!;
+
+      for (final order in const [
+        [FlashColor.red, FlashColor.blue],
+        [FlashColor.blue, FlashColor.red],
+      ]) {
+        final analyzer = ScreenFlashAnalyzer(sequence: order);
+        analyzer.addSample(FlashColor.red, redSample);
+        analyzer.addSample(FlashColor.blue, blueSample);
+
+        final res = analyzer.evaluate();
+        expect(res.passed, isTrue);
+        expect(res.oppositeShift, isFalse);
+        expect(res.positiveZones, 3);
+        expect(res.deltaRB, greaterThan(20.0));
+      }
+    });
+
+    test('maps upright bbox back to rotated 270deg sensor coordinates cleanly', () {
+      // Raw 160x120 NV21 rotated 270deg -> upright 120x160.
+      // Upright center x=60, y=100 maps to raw x = 160 - 1 - 100 = 59, y = 60.
+      // Fill the rest with neutral gray and ONLY put Red face shift around raw x=[10..110], y=[20..100].
+      const rawW = 160;
+      const rawH = 120;
+      final bytes = Uint8List(rawW * rawH + (rawW * rawH) ~/ 2);
+      bytes.fillRange(0, rawW * rawH, 130);
+      for (int i = rawW * rawH; i < bytes.length; i += 2) {
+        bytes[i] = 128;
+        bytes[i + 1] = 128;
+      }
+      for (int ry = 20; ry < 100; ry++) {
+        for (int rx = 10; rx < 110; rx++) {
+          final uvIdx = rawW * rawH + (ry >> 1) * rawW + (rx & ~1);
+          bytes[uvIdx] = 160; // high V (Red)
+          bytes[uvIdx + 1] = 105; // low U (less Blue)
+        }
+      }
+      final planes = [RawImagePlane(bytes: bytes, bytesPerRow: rawW, bytesPerPixel: 1)];
+      final sample = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: planes,
+        imageWidth: rawW,
+        imageHeight: rawH,
+        isBgra: false,
+        uprightBbox: const Rect.fromLTWH(20, 50, 80, 100),
+        sensorOrientation: 270,
+      );
+      expect(sample, isNotNull);
+      expect(sample!.rMinusB, greaterThan(30.0));
+    });
+
+    test('supports YUV420 3-plane and BGRA8888 1-plane skin sampling', () {
+      const box = Rect.fromLTWH(20, 20, 80, 80);
+      final yuvRed = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: makeYuv420Planes(width: 160, height: 160, r: 170, g: 120, b: 100),
+        imageWidth: 160,
+        imageHeight: 160,
+        isBgra: false,
+        uprightBbox: box,
+        sensorOrientation: 90,
+      )!;
+      final bgraBlue = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: makeBgraPlanes(width: 160, height: 160, r: 100, g: 120, b: 170),
+        imageWidth: 160,
+        imageHeight: 160,
+        isBgra: true,
+        uprightBbox: box,
+        sensorOrientation: 0,
+      )!;
+
+      expect(yuvRed.rMinusB, greaterThan(20.0));
+      expect(bgraBlue.rMinusB, lessThan(-20.0));
+    });
+
+    test('rejects pre-recorded video with constant frames or inverted color shift', () {
+      const box = Rect.fromLTWH(20, 20, 100, 100);
+      final constantSample = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: makeNv21Planes(width: 160, height: 160, r: 135, g: 120, b: 118),
+        imageWidth: 160,
+        imageHeight: 160,
+        isBgra: false,
+        uprightBbox: box,
+        sensorOrientation: 0,
+      )!;
+
+      // Case 1: video ignores Red/Blue flash (same pixel stream)
+      final flatReplay = ScreenFlashAnalyzer(
+        sequence: const [FlashColor.red, FlashColor.blue],
+      );
+      flatReplay.addSample(FlashColor.red, constantSample);
+      flatReplay.addSample(FlashColor.blue, constantSample);
+      final flatRes = flatReplay.evaluate();
+      expect(flatRes.passed, isFalse);
+      expect(flatRes.oppositeShift, isFalse);
+
+      // Case 2: video shifts in the opposite direction of our randomized flash
+      final shiftedBlueSample = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: makeNv21Planes(width: 160, height: 160, r: 110, g: 120, b: 160),
+        imageWidth: 160,
+        imageHeight: 160,
+        isBgra: false,
+        uprightBbox: box,
+        sensorOrientation: 0,
+      )!;
+      final shiftedRedSample = ScreenFlashAnalyzer.sampleSkinFromPlanes(
+        planes: makeNv21Planes(width: 160, height: 160, r: 160, g: 120, b: 110),
+        imageWidth: 160,
+        imageHeight: 160,
+        isBgra: false,
+        uprightBbox: box,
+        sensorOrientation: 0,
+      )!;
+      final wrongOrderReplay = ScreenFlashAnalyzer(
+        sequence: const [FlashColor.red, FlashColor.blue],
+      );
+      wrongOrderReplay.addSample(FlashColor.red, shiftedBlueSample);
+      wrongOrderReplay.addSample(FlashColor.blue, shiftedRedSample);
+      final wrongRes = wrongOrderReplay.evaluate();
+      expect(wrongRes.passed, isFalse);
+      expect(wrongRes.oppositeShift, isTrue);
+
+      // Case 3: incomplete samples fail safely
+      final incomplete = ScreenFlashAnalyzer(
+        sequence: const [FlashColor.red, FlashColor.blue],
+      );
+      incomplete.addSample(FlashColor.red, shiftedRedSample);
+      expect(incomplete.evaluate().passed, isFalse);
+      expect(incomplete.evaluate().sufficientData, isFalse);
+    });
+
+    test('evaluateCombinedLiveness never bypasses spoof verdicts or replay failures', () {
+      const livePassive = LivenessResult(
+        isLive: true,
+        liveScore: 0.98,
+        spoofPrintScore: 0.01,
+        spoofReplayScore: 0.02,
+        uidaiAttempted: true,
+      );
+      const spoofPassive = LivenessResult(
+        isLive: false,
+        liveScore: 0.40,
+        spoofPrintScore: 0.60,
+        spoofReplayScore: 0.80,
+        failureReason: 'screen replay detected',
+        uidaiAttempted: true,
+      );
+      const goodFlash = ScreenFlashResult(
+        passed: true,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: 12.0,
+        normDeltaRB: 0.10,
+        positiveZones: 3,
+        avgLuma: 120.0,
+      );
+      const flatReplayFlash = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: 0.2,
+        normDeltaRB: 0.002,
+        positiveZones: 0,
+        avgLuma: 120.0,
+        failureReason: 'No live light reflection detected.',
+      );
+
+      // Spoof still image must fail even if flash looked ok
+      expect(evaluateCombinedLiveness(spoofPassive, goodFlash), isNotNull);
+
+      // Screen replay failing flash must fail even if passive still passed
+      expect(evaluateCombinedLiveness(livePassive, flatReplayFlash), isNotNull);
+
+      // Missing flash result fails
+      expect(evaluateCombinedLiveness(livePassive, null), isNotNull);
+
+      // Both passing succeeds
+      expect(evaluateCombinedLiveness(livePassive, goodFlash), isNull);
+
+      // Outdoor bright sunlight requires high UIDAI live confidence
+      const outdoorFlash = ScreenFlashResult(
+        passed: true,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: true,
+        deltaRB: 0.1,
+        normDeltaRB: 0.001,
+        positiveZones: 1,
+        avgLuma: 205.0,
+      );
+      const borderlinePassive = LivenessResult(
+        isLive: true,
+        liveScore: 0.91,
+        spoofPrintScore: 0.09,
+        spoofReplayScore: 0.05,
+        uidaiAttempted: true,
+      );
+      expect(evaluateCombinedLiveness(borderlinePassive, outdoorFlash), isNotNull);
+      expect(evaluateCombinedLiveness(livePassive, outdoorFlash), isNull);
     });
   });
 }

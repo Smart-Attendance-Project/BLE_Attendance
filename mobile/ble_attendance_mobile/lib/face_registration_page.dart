@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:dio/dio.dart';
@@ -9,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 
+import 'ml/face_capture_overlay.dart';
 import 'ml/face_recognizer.dart';
 import 'ml/liveness_detector.dart';
 
@@ -16,14 +16,8 @@ import 'ml/liveness_detector.dart';
 /// Returns `true` if the server accepted it, `false` or throws on failure.
 typedef EmbeddingUploader = Future<bool> Function(List<double> embedding);
 
-/// Full-screen page for registering a student's face using passive liveness
-/// detection.
-///
-/// Features:
-/// - Real-time camera stream analysis (distance, orientation, lighting).
-/// - Passive natural blink state machine (no gestures needed).
-/// - Automatic capture upon completed blink cycle.
-/// - Uploads 192-d embedding to backend and caches locally upon confirmation.
+/// Full-screen page for registering a student's face using passive neural
+/// liveness + randomized screen-flash reflection detection.
 class FaceRegistrationPage extends StatefulWidget {
   const FaceRegistrationPage({super.key, required this.onUpload});
 
@@ -49,19 +43,36 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
 
   bool _initialising = true;
   bool _processing = false;
-  bool _passiveFallback = false;
   String _statusText = 'Position your face in the oval';
   bool _success = false;
 
-  // Stream state
+  // Stream & screen-flash state
   bool _isStreamActive = false;
   bool _isProcessingFrame = false;
   bool _isCapturingStill = false;
   LivenessStreamFeedback? _streamFeedback;
+  ScreenFlashCoordinator? _flashCoordinator;
+  FlashColor? _activeFlashColor;
+  Rect? _lastFaceBbox;
 
   @override
   void initState() {
     super.initState();
+    _flashCoordinator = ScreenFlashCoordinator(
+      onPhaseColorChanged: (color, index, total) {
+        if (!mounted || _isCapturingStill || _success) return;
+        setState(() {
+          _activeFlashColor = color;
+          if (color != null) {
+            _statusText = 'Light check (${index + 1}/$total) — Hold still…';
+          }
+        });
+      },
+      onCompleted: (flashResult) {
+        if (!mounted || _success) return;
+        _captureAfterFlash(flashResult);
+      },
+    );
     _init();
   }
 
@@ -69,7 +80,6 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
     try {
       await _recognizer.init();
       await _livenessDetector.init();
-      _passiveFallback = false;
       _livenessDetector.passiveEnabled = true;
       final cameras = await availableCameras();
       if (cameras.isEmpty) {
@@ -111,6 +121,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
 
   @override
   void dispose() {
+    _flashCoordinator?.dispose();
     _stopImageStream();
     _cameraController?.dispose();
     _faceDetector.close();
@@ -133,13 +144,22 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
 
     try {
       await _cameraController!.startImageStream((CameraImage image) async {
-        if (!_isStreamActive ||
-            _isProcessingFrame ||
-            _isCapturingStill ||
-            _processing ||
-            _success) {
+        if (!_isStreamActive || _isCapturingStill || _processing || _success) {
           return;
         }
+        final flashCoord = _flashCoordinator;
+        if (flashCoord != null &&
+            flashCoord.isActive &&
+            _lastFaceBbox != null &&
+            _cameraController != null) {
+          flashCoord.handleStreamFrame(
+            image,
+            lastFaceBbox: _lastFaceBbox!,
+            sensorOrientation: _cameraController!.description.sensorOrientation,
+          );
+          return;
+        }
+        if (_isProcessingFrame) return;
         _isProcessingFrame = true;
 
         try {
@@ -159,20 +179,21 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
             luminance: luminance,
           );
 
-          if (mounted && !_isCapturingStill && !_success) {
+          if (mounted &&
+              !_isCapturingStill &&
+              !_success &&
+              !(flashCoord?.isActive ?? false)) {
+            _lastFaceBbox = feedback.face?.boundingBox;
             setState(() {
               _streamFeedback = feedback;
               _statusText = feedback.message;
             });
 
-            // Automatic capture: primary UIDAI passive path, blink fallback.
-            if (!_processing) {
-              if (feedback.passiveReady && !_passiveFallback) {
-                _onLivenessConfirmed(viaBlink: false);
-              } else if (feedback.status ==
-                  LivenessStreamStatus.passed) {
-                _onLivenessConfirmed(viaBlink: true);
-              }
+            if (!_processing &&
+                _lastFaceBbox != null &&
+                (feedback.passiveReady ||
+                    feedback.status == LivenessStreamStatus.passed)) {
+              _startFlashCheck();
             }
           }
         } catch (e) {
@@ -201,22 +222,33 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
   }
 
   // -----------------------------------------------------------------------
-  // Capture & Registration Flow
+  // Screen-Flash & Registration Capture Flow
   // -----------------------------------------------------------------------
 
-  Future<void> _onLivenessConfirmed({bool viaBlink = true}) async {
+  void _startFlashCheck() {
     if (_processing || _isCapturingStill || _success) return;
-    _isCapturingStill = true;
+    final coord = _flashCoordinator;
+    if (coord == null || coord.isActive || _lastFaceBbox == null) return;
+    coord.start();
+  }
 
+  Future<void> _captureAfterFlash(ScreenFlashResult flashResult) async {
+    if (_processing || _isCapturingStill || _success) return;
+    if (!mounted ||
+        _cameraController == null ||
+        !_cameraController!.value.isInitialized) {
+      return;
+    }
+
+    _isCapturingStill = true;
     setState(() {
       _processing = true;
-      _statusText = viaBlink
-          ? '✅ Blink confirmed! Capturing face profile…'
-          : '✅ Liveness confirmed! Capturing face profile…';
+      _activeFlashColor = null;
+      _statusText = 'Checking liveness & capturing profile…';
     });
 
     await _stopImageStream();
-    await Future.delayed(const Duration(milliseconds: 150));
+    await Future.delayed(const Duration(milliseconds: 140));
 
     if (!mounted ||
         _cameraController == null ||
@@ -228,10 +260,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
 
     try {
       final xFile = await _cameraController!.takePicture();
-      await _processRegistrationPicture(
-        xFile,
-        isPassiveBlinkVerified: viaBlink,
-      );
+      await _processRegistrationPicture(xFile, flashResult: flashResult);
     } catch (e) {
       setState(() {
         _statusText = 'Capture error: ${_shortError(e)}';
@@ -243,7 +272,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
     }
   }
 
-  Future<void> _manualCapture() async {
+  void _manualCapture() {
     if (_processing ||
         _isCapturingStill ||
         _success ||
@@ -251,41 +280,19 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         !_cameraController!.value.isInitialized) {
       return;
     }
-
-    _isCapturingStill = true;
-    setState(() {
-      _processing = true;
-      _statusText = 'Detecting face…';
-    });
-
-    await _stopImageStream();
-    await Future.delayed(const Duration(milliseconds: 150));
-
-    if (!mounted ||
-        _cameraController == null ||
-        !_cameraController!.value.isInitialized) {
-      _processing = false;
-      _isCapturingStill = false;
+    if (_flashCoordinator?.isActive ?? false) return;
+    if (_lastFaceBbox == null) {
+      setState(() {
+        _statusText = 'Align your face inside the oval first.';
+      });
       return;
     }
-
-    try {
-      final xFile = await _cameraController!.takePicture();
-      await _processRegistrationPicture(xFile, isPassiveBlinkVerified: false);
-    } catch (e) {
-      setState(() {
-        _statusText = 'Capture error: ${_shortError(e)}';
-        _processing = false;
-      });
-      _resumeStreamDelayed();
-    } finally {
-      _isCapturingStill = false;
-    }
+    _startFlashCheck();
   }
 
   Future<void> _processRegistrationPicture(
     XFile xFile, {
-    required bool isPassiveBlinkVerified,
+    required ScreenFlashResult flashResult,
   }) async {
     try {
       final bytes = await xFile.readAsBytes();
@@ -367,7 +374,8 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         );
       }
 
-      // Secondary liveness check
+      // Secondary anti-spoofing check: enforce UIDAI + SilentFace AND
+      // randomized screen-flash reflection without any blink bypass.
       final stillLiveness = _livenessDetector.check(
         fullImage,
         bboxX: rect.left.toInt(),
@@ -380,14 +388,14 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         headEulerAngleZ: face.headEulerAngleZ,
       );
 
-      if (!isPassiveBlinkVerified && !stillLiveness.isLive) {
-        _passiveFallback = true;
-        _livenessDetector.passiveEnabled = false;
+      final livenessFailure =
+          evaluateCombinedLiveness(stillLiveness, flashResult);
+      if (livenessFailure != null) {
         setState(() {
-          _statusText =
-              'Liveness check failed (${stillLiveness.spoofType}). '
-              'Please blink naturally at the camera.';
+          _statusText = livenessFailure;
           _processing = false;
+          _activeFlashColor = null;
+          _lastFaceBbox = null;
         });
         _resumeStreamDelayed();
         return;
@@ -442,10 +450,6 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
       );
       await _storage.write(key: 'face_registered', value: 'true');
 
-      try {
-        await File(xFile.path).delete();
-      } catch (_) {}
-
       setState(() {
         _success = true;
         _statusText = '✅ Face registered successfully!';
@@ -460,6 +464,10 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         _processing = false;
       });
       _resumeStreamDelayed();
+    } finally {
+      try {
+        await File(xFile.path).delete();
+      } catch (_) {}
     }
   }
 
@@ -483,46 +491,20 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
     return s.length > 60 ? s.substring(0, 60) : s;
   }
 
-  Color _resolveOverlayColor(ColorScheme cs) {
-    if (_success) return const Color(0xFF16A34A);
-
-    final fb = _streamFeedback;
-    if (fb == null) return Colors.white54;
-
-    switch (fb.status) {
-      case LivenessStreamStatus.passed:
-        return const Color(0xFF16A34A);
-      case LivenessStreamStatus.blinkInProgress:
-        return Colors.cyanAccent;
-      case LivenessStreamStatus.faceReady:
-        return Colors.lightBlueAccent;
-      case LivenessStreamStatus.tooFar:
-      case LivenessStreamStatus.tooClose:
-      case LivenessStreamStatus.lookStraight:
-      case LivenessStreamStatus.tiltHead:
-      case LivenessStreamStatus.offCenter:
-        return Colors.amber;
-      case LivenessStreamStatus.noFace:
-        return Colors.white54;
-      case LivenessStreamStatus.multipleFaces:
-      case LivenessStreamStatus.tooDark:
-      case LivenessStreamStatus.tooBright:
-        return Colors.redAccent;
-      case LivenessStreamStatus.initialising:
-        return Colors.white54;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final overlayColor = _resolveOverlayColor(cs);
+    final overlayColor = resolveLivenessOverlayColor(
+      _streamFeedback,
+      success: _success,
+      activeFlash: _activeFlashColor,
+    );
     final progress = _streamFeedback?.progress ?? 0.0;
+    final scaffoldBg = _activeFlashColor?.screenColor ?? Colors.black;
 
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: scaffoldBg,
       appBar: AppBar(
-        backgroundColor: Colors.black,
+        backgroundColor: scaffoldBg,
         foregroundColor: Colors.white,
         title: const Text(
           'Register Face',
@@ -552,70 +534,28 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
                             borderRadius: BorderRadius.circular(16),
                             child: CameraPreview(_cameraController!),
                           ),
-                          // Top blinking instruction card
-                          Positioned(
-                            top: 24,
-                            left: 24,
-                            right: 24,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withAlpha(190),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: Colors.amber.withAlpha(180),
-                                  width: 1.2,
-                                ),
-                              ),
-                              child: const Row(
-                                children: [
-                                  Icon(
-                                    Icons.remove_red_eye_rounded,
-                                    color: Colors.amber,
-                                    size: 22,
-                                  ),
-                                  SizedBox(width: 10),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          'Blink Eyes to Register',
-                                          style: TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 13,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                        SizedBox(height: 2),
-                                        Text(
-                                          'Align in oval & BLINK naturally to capture automatically.',
-                                          style: TextStyle(
-                                            color: Colors.white70,
-                                            fontSize: 11,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
+                          // Dynamic Oval Guide Overlay + screen flash surround
+                          IgnorePointer(
+                            child: CustomPaint(
+                              size: Size.infinite,
+                              painter: FaceOvalOverlayPainter(
+                                color: overlayColor,
+                                progress: progress,
+                                activeFlash: _activeFlashColor,
                               ),
                             ),
                           ),
 
-                          // Dynamic Oval Guide Overlay
-                          IgnorePointer(
-                            child: CustomPaint(
-                              size: Size.infinite,
-                              painter: _OvalOverlayPainter(
-                                color: overlayColor,
-                                progress: progress,
-                              ),
+                          // Top guidance banner
+                          Positioned(
+                            top: 24,
+                            left: 24,
+                            right: 24,
+                            child: LivenessGuidanceBanner(
+                              activeFlash: _activeFlashColor,
+                              title: 'Live Face Check',
+                              subtitle:
+                                  'Align face in oval — captures automatically.',
                             ),
                           ),
 
@@ -671,13 +611,17 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
                       ),
                     ),
 
-                    // Manual Capture Button (Fallback)
+                    // Manual trigger button (still runs Screen-Flash + full anti-spoof)
                     Padding(
                       padding: const EdgeInsets.all(24),
                       child: SizedBox(
                         width: double.infinity,
                         child: FilledButton.icon(
-                          onPressed: _processing || _success ? null : _manualCapture,
+                          onPressed: _processing ||
+                                  _success ||
+                                  (_flashCoordinator?.isActive ?? false)
+                              ? null
+                              : _manualCapture,
                           icon: _processing
                               ? const SizedBox(
                                   width: 20,
@@ -689,7 +633,11 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
                                 )
                               : const Icon(Icons.camera_alt_rounded),
                           label: Text(
-                            _processing ? 'Processing…' : 'Capture Face Manually',
+                            (_flashCoordinator?.isActive ?? false)
+                                ? 'Checking Light…'
+                                : (_processing
+                                    ? 'Processing…'
+                                    : 'Capture Face Manually'),
                           ),
                           style: FilledButton.styleFrom(
                             padding: const EdgeInsets.symmetric(vertical: 16),
@@ -705,53 +653,4 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
                 ),
     );
   }
-}
-
-class _OvalOverlayPainter extends CustomPainter {
-  _OvalOverlayPainter({
-    required this.color,
-    this.progress = 0.0,
-  });
-
-  final Color color;
-  final double progress;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    final ovalRect = Rect.fromCenter(
-      center: Offset(size.width / 2, size.height * 0.42),
-      width: size.width * 0.65,
-      height: size.height * 0.52,
-    );
-
-    final bgPaint = Paint()..color = Colors.black.withAlpha(130);
-    final ovalPath = Path()..addOval(ovalRect);
-    final bgPath = Path()
-      ..addRect(rect)
-      ..addPath(ovalPath, Offset.zero);
-    bgPath.fillType = PathFillType.evenOdd;
-    canvas.drawPath(bgPath, bgPaint);
-
-    final borderPaint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.5;
-    canvas.drawOval(ovalRect, borderPaint);
-
-    if (progress > 0.0 && progress < 1.0) {
-      final progressPaint = Paint()
-        ..color = Colors.white
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 4.5
-        ..strokeCap = StrokeCap.round;
-
-      final sweepAngle = 2 * pi * progress;
-      canvas.drawArc(ovalRect, -pi / 2, sweepAngle, false, progressPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _OvalOverlayPainter old) =>
-      old.color != color || old.progress != progress;
 }

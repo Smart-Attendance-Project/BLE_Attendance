@@ -582,7 +582,11 @@ class LivenessDetector {
   // Secondary Still-Image Texture Analysis (For Final Capture Validation)
   // ---------------------------------------------------------------------------
 
-  /// Run the multi-signal texture analysis on the captured still image.
+  /// Run the multi-signal anti-spoofing analysis on the captured still image.
+  ///
+  /// When both models are loaded, runs UIDAI full-frame passive detection AND
+  /// SilentFace (`silentface.tflite`) 3-class `[print, live, replay]` checks
+  /// together so neither photo prints nor video screen replays slip through.
   LivenessResult check(
     img.Image fullImage, {
     required int bboxX,
@@ -594,36 +598,67 @@ class LivenessDetector {
     double? headEulerAngleY,
     double? headEulerAngleZ,
   }) {
-    // Primary: UIDAI full-frame passive model. This runs on the whole upright
-    // still image (not a face crop), resized to 224x224 with RGB/255
-    // normalization. The model outputs a spoof logit; sigmoid < 0.10 is live.
-    // The face should occupy roughly 5%-15% of the frame, matching UIDAI's
-    // own scale gate.
     final frameArea = fullImage.width * fullImage.height;
     final faceArea = bboxW * bboxH;
     final areaRatio = frameArea > 0 ? (faceArea / frameArea) * 100.0 : 0.0;
+
     final uidaiScore = _runUidaiLiveness(fullImage);
+    final nnScores = _runSilentFace(
+      fullImage,
+      bboxX: bboxX,
+      bboxY: bboxY,
+      bboxW: bboxW,
+      bboxH: bboxH,
+    );
+    final nnPrintScore = nnScores?.$1;
+    final nnLiveScore = nnScores?.$2;
+    final nnReplayScore = nnScores?.$3;
+
     if (uidaiScore != null) {
       final areaOk =
           areaRatio >= uidaiMinFaceArea && areaRatio <= uidaiMaxFaceArea;
-      final isLive = areaOk && uidaiScore < uidaiSpoofThreshold;
-      final failureReason = isLive
-          ? null
-          : areaOk
-              ? 'spoof detected'
-              : 'face too far or too close';
+      final uidaiLive = areaOk && uidaiScore < uidaiSpoofThreshold;
+
+      // Secondary hard-veto from SilentFace when strongly confident of screen
+      // replay or print attack even if a sharp OLED screen slipped past UIDAI.
+      final strongReplay =
+          nnReplayScore != null &&
+          nnLiveScore != null &&
+          nnReplayScore > 0.65 &&
+          nnLiveScore < 0.30;
+      final strongPrint =
+          nnPrintScore != null &&
+          nnLiveScore != null &&
+          nnPrintScore > 0.75 &&
+          nnLiveScore < 0.25;
+
+      final isLive = uidaiLive && !strongReplay && !strongPrint;
+      String? failureReason;
+      if (!isLive) {
+        if (!areaOk) {
+          failureReason = 'face too far or too close';
+        } else if (strongReplay) {
+          failureReason = 'screen replay detected';
+        } else if (strongPrint) {
+          failureReason = 'print attack detected';
+        } else {
+          failureReason = 'spoof detected';
+        }
+      }
 
       debugPrint(
         '[LivenessDetector] UIDAI passive score='
         '${uidaiScore.toStringAsFixed(4)} '
-        'area=${areaRatio.toStringAsFixed(1)}% isLive=$isLive',
+        'area=${areaRatio.toStringAsFixed(1)}% '
+        'silentFace=${nnScores != null ? 'live=${nnLiveScore!.toStringAsFixed(3)}/replay=${nnReplayScore!.toStringAsFixed(3)}' : 'n/a'} '
+        'isLive=$isLive',
       );
 
       return LivenessResult(
         isLive: isLive,
         liveScore: (1.0 - uidaiScore).clamp(0.0, 1.0).toDouble(),
-        spoofPrintScore: uidaiScore,
-        spoofReplayScore: 0.0,
+        spoofPrintScore: nnPrintScore ?? uidaiScore,
+        spoofReplayScore: nnReplayScore ?? 0.0,
         failureReason: failureReason,
         uidaiAttempted: true,
       );
@@ -701,64 +736,6 @@ class LivenessDetector {
       weightedScore += w * poseScore;
     }
 
-    // --- 1. TFLite Neural Network Anti-Spoofing Inference (silentface.tflite) ---
-    double? nnLiveScore;
-    double? nnPrintScore;
-    double? nnReplayScore;
-
-    if (_interpreter != null) {
-      try {
-        const double cropScale = 2.7;
-        final cx = bboxX + bboxW / 2.0;
-        final cy = bboxY + bboxH / 2.0;
-        final halfW = (bboxW * cropScale / 2.0).ceil();
-        final halfH = (bboxH * cropScale / 2.0).ceil();
-
-        final x = (cx - halfW).round().clamp(0, fullImage.width - 1);
-        final y = (cy - halfH).round().clamp(0, fullImage.height - 1);
-        final w = (cx + halfW).round().clamp(x + 1, fullImage.width) - x;
-        final h = (cy + halfH).round().clamp(y + 1, fullImage.height) - y;
-
-        final nnCrop = img.copyCrop(fullImage, x: x, y: y, width: w, height: h);
-        final nnResized = img.copyResize(
-          nnCrop,
-          width: 80,
-          height: 80,
-          interpolation: img.Interpolation.linear,
-        );
-
-        final input = Float32List(1 * 3 * 80 * 80);
-        for (int row = 0; row < 80; row++) {
-          for (int col = 0; col < 80; col++) {
-            final p = nnResized.getPixel(col, row);
-            final r = p.r.toDouble() / 255.0;
-            final g = p.g.toDouble() / 255.0;
-            final b = p.b.toDouble() / 255.0;
-
-            final base = row * 80 + col;
-            input[0 * 80 * 80 + base] = b; // B
-            input[1 * 80 * 80 + base] = g; // G
-            input[2 * 80 * 80 + base] = r; // R
-          }
-        }
-
-        final inputTensor = input.reshape([1, 3, 80, 80]);
-        final output = List.filled(1 * 3, 0.0).reshape([1, 3]);
-        _interpreter!.run(inputTensor, output);
-
-        final scores = List<double>.from(output[0] as List);
-        nnPrintScore = scores[0];
-        nnLiveScore = scores[1];
-        nnReplayScore = scores[2];
-        debugPrint(
-          '[LivenessDetector] TFLite NN scores: print=${scores[0].toStringAsFixed(4)}, '
-          'live=${scores[1].toStringAsFixed(4)}, replay=${scores[2].toStringAsFixed(4)}',
-        );
-      } catch (e) {
-        debugPrint('[LivenessDetector] TFLite NN inference error: $e');
-      }
-    }
-
     final textureLiveScore = totalWeight > 0 ? weightedScore / totalWeight : 0.0;
 
     double liveScore;
@@ -785,6 +762,79 @@ class LivenessDetector {
       spoofPrintScore: spoofPrintScore,
       spoofReplayScore: spoofReplayScore,
     );
+  }
+
+  /// Runs SilentFace (`silentface.tflite`) on an 80x80 expanded face crop and
+  /// returns `(printProb, liveProb, replayProb)`, normalized via softmax if the
+  /// raw model output is unnormalized logits.
+  (double, double, double)? _runSilentFace(
+    img.Image fullImage, {
+    required int bboxX,
+    required int bboxY,
+    required int bboxW,
+    required int bboxH,
+  }) {
+    final interpreter = _interpreter;
+    if (interpreter == null) return null;
+
+    try {
+      const double cropScale = 2.7;
+      final cx = bboxX + bboxW / 2.0;
+      final cy = bboxY + bboxH / 2.0;
+      final halfW = (bboxW * cropScale / 2.0).ceil();
+      final halfH = (bboxH * cropScale / 2.0).ceil();
+
+      final x = (cx - halfW).round().clamp(0, fullImage.width - 1);
+      final y = (cy - halfH).round().clamp(0, fullImage.height - 1);
+      final w = (cx + halfW).round().clamp(x + 1, fullImage.width) - x;
+      final h = (cy + halfH).round().clamp(y + 1, fullImage.height) - y;
+
+      final nnCrop = img.copyCrop(fullImage, x: x, y: y, width: w, height: h);
+      final nnResized = img.copyResize(
+        nnCrop,
+        width: 80,
+        height: 80,
+        interpolation: img.Interpolation.linear,
+      );
+
+      final input = Float32List(1 * 3 * 80 * 80);
+      for (int row = 0; row < 80; row++) {
+        for (int col = 0; col < 80; col++) {
+          final p = nnResized.getPixel(col, row);
+          final r = p.r.toDouble() / 255.0;
+          final g = p.g.toDouble() / 255.0;
+          final b = p.b.toDouble() / 255.0;
+
+          final base = row * 80 + col;
+          input[0 * 80 * 80 + base] = b; // B
+          input[1 * 80 * 80 + base] = g; // G
+          input[2 * 80 * 80 + base] = r; // R
+        }
+      }
+
+      final inputTensor = input.reshape([1, 3, 80, 80]);
+      final output = List.filled(1 * 3, 0.0).reshape([1, 3]);
+      interpreter.run(inputTensor, output);
+
+      var scores = List<double>.from(output[0] as List);
+      final sum = scores[0] + scores[1] + scores[2];
+      final hasNegative = scores.any((s) => s < 0.0);
+      if (hasNegative || (sum - 1.0).abs() > 0.05) {
+        final maxVal = scores.reduce(max);
+        final exps = scores.map((s) => exp(s - maxVal)).toList();
+        final expSum = exps[0] + exps[1] + exps[2];
+        scores = exps.map((e) => e / expSum).toList();
+      }
+
+      debugPrint(
+        '[LivenessDetector] TFLite NN scores: print=${scores[0].toStringAsFixed(4)}, '
+        'live=${scores[1].toStringAsFixed(4)}, replay=${scores[2].toStringAsFixed(4)}',
+      );
+      return (scores[0], scores[1], scores[2]);
+    } catch (e) {
+      debugPrint('[LivenessDetector] TFLite NN inference error: $e');
+      return null;
+    }
   }
 
   /// Runs the UIDAI 224x224 full-frame passive model and returns the spoof
@@ -938,5 +988,468 @@ class LivenessDetector {
       return (1.0 - (density - 0.55) / 0.20).clamp(0.0, 1.0);
     }
     return 1.0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Active Screen-Flash Reflection Anti-Spoofing
+// ---------------------------------------------------------------------------
+
+/// Screen illumination colors emitted in randomized order during the brief
+/// active reflection check.
+enum FlashColor { red, blue }
+
+extension FlashColorUi on FlashColor {
+  Color get screenColor => this == FlashColor.red
+      ? const Color(0xFFFF1A24)
+      : const Color(0xFF1459FF);
+
+  String get label => this == FlashColor.red ? 'Red' : 'Blue';
+}
+
+/// Sampled mean RGB and diffuse skin zone `(R - B)` values from one camera
+/// frame inside the detected face bounding box.
+class SkinColorSample {
+  final double meanR;
+  final double meanG;
+  final double meanB;
+  final double meanLuma;
+  final double foreheadRMinusB;
+  final double leftCheekRMinusB;
+  final double rightCheekRMinusB;
+
+  const SkinColorSample({
+    required this.meanR,
+    required this.meanG,
+    required this.meanB,
+    required this.meanLuma,
+    required this.foreheadRMinusB,
+    required this.leftCheekRMinusB,
+    required this.rightCheekRMinusB,
+  });
+
+  double get rMinusB => meanR - meanB;
+}
+
+/// Evaluation result of the randomized Red/Blue screen-flash reflection check.
+class ScreenFlashResult {
+  final bool passed;
+  final bool sufficientData;
+  final bool oppositeShift;
+  final bool brightAmbient;
+  final double deltaRB;
+  final double normDeltaRB;
+  final int positiveZones;
+  final double avgLuma;
+  final String? failureReason;
+
+  const ScreenFlashResult({
+    required this.passed,
+    required this.sufficientData,
+    required this.oppositeShift,
+    required this.brightAmbient,
+    required this.deltaRB,
+    required this.normDeltaRB,
+    required this.positiveZones,
+    required this.avgLuma,
+    this.failureReason,
+  });
+
+  @override
+  String toString() =>
+      'ScreenFlashResult(passed=$passed, deltaRB=${deltaRB.toStringAsFixed(2)}, '
+      'norm=${normDeltaRB.toStringAsFixed(3)}, zones=$positiveZones/3, '
+      'luma=${avgLuma.toStringAsFixed(1)}'
+      '${failureReason != null ? ', reason=$failureReason' : ''})';
+}
+
+/// Plain plane descriptor so sampling helpers work with both `CameraImage`
+/// streams and synthetic byte buffers in unit tests.
+class RawImagePlane {
+  final Uint8List bytes;
+  final int bytesPerRow;
+  final int? bytesPerPixel;
+
+  const RawImagePlane({
+    required this.bytes,
+    required this.bytesPerRow,
+    this.bytesPerPixel,
+  });
+}
+
+/// Evaluates whether the face reflects randomized Red vs Blue screen light in
+/// real time (physics check that pre-recorded blinking videos cannot fake).
+class ScreenFlashAnalyzer {
+  static const double minDeltaRB = 1.2;
+  static const double minNormDeltaRB = 0.012;
+  static const int minPositiveZones = 2;
+  static const double brightAmbientThreshold = 195.0;
+
+  late final List<FlashColor> sequence;
+  final List<SkinColorSample> _redSamples = [];
+  final List<SkinColorSample> _blueSamples = [];
+
+  ScreenFlashAnalyzer({List<FlashColor>? sequence, Random? rng}) {
+    if (sequence != null && sequence.length >= 2) {
+      this.sequence = List<FlashColor>.unmodifiable(sequence);
+    } else {
+      final r = rng ?? Random.secure();
+      this.sequence = r.nextBool()
+          ? const [FlashColor.red, FlashColor.blue]
+          : const [FlashColor.blue, FlashColor.red];
+    }
+  }
+
+  int get redCount => _redSamples.length;
+  int get blueCount => _blueSamples.length;
+
+  void reset() {
+    _redSamples.clear();
+    _blueSamples.clear();
+  }
+
+  void addSample(FlashColor color, SkinColorSample sample) {
+    if (color == FlashColor.red) {
+      _redSamples.add(sample);
+    } else {
+      _blueSamples.add(sample);
+    }
+  }
+
+  /// Evaluate collected samples across the two flash phases.
+  ScreenFlashResult evaluate() {
+    if (_redSamples.isEmpty || _blueSamples.isEmpty) {
+      return const ScreenFlashResult(
+        passed: false,
+        sufficientData: false,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: 0.0,
+        normDeltaRB: 0.0,
+        positiveZones: 0,
+        avgLuma: 0.0,
+        failureReason: 'Light check incomplete — keep your face steady.',
+      );
+    }
+
+    final redMean = _averageSamples(_redSamples);
+    final blueMean = _averageSamples(_blueSamples);
+
+    final deltaRB = redMean.rMinusB - blueMean.rMinusB;
+    final avgLuma = 0.5 * (redMean.meanLuma + blueMean.meanLuma);
+    final normDeltaRB = deltaRB / max(avgLuma, 30.0);
+
+    final fhDiff = redMean.foreheadRMinusB - blueMean.foreheadRMinusB;
+    final lcDiff = redMean.leftCheekRMinusB - blueMean.leftCheekRMinusB;
+    final rcDiff = redMean.rightCheekRMinusB - blueMean.rightCheekRMinusB;
+    final positiveZones =
+        [fhDiff, lcDiff, rcDiff].where((d) => d > 0.25).length;
+
+    // Color shifted in the opposite direction of our randomized flash order
+    // — strong indicator of a playing video shifting colors independently.
+    if (deltaRB < -0.5) {
+      return ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: true,
+        brightAmbient: false,
+        deltaRB: deltaRB,
+        normDeltaRB: normDeltaRB,
+        positiveZones: positiveZones,
+        avgLuma: avgLuma,
+        failureReason: 'Screen replay detected (light reflection mismatch).',
+      );
+    }
+
+    // In direct bright sunlight, phone screen brightness is drowned out; defer
+    // to strong neural passive models without blocking outdoor live faces.
+    if (avgLuma >= brightAmbientThreshold) {
+      return ScreenFlashResult(
+        passed: deltaRB >= 0.0,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: true,
+        deltaRB: deltaRB,
+        normDeltaRB: normDeltaRB,
+        positiveZones: positiveZones,
+        avgLuma: avgLuma,
+        failureReason:
+            deltaRB >= 0.0 ? null : 'Light check failed in bright glare.',
+      );
+    }
+
+    final passed =
+        deltaRB >= minDeltaRB &&
+        normDeltaRB >= minNormDeltaRB &&
+        positiveZones >= minPositiveZones;
+
+    return ScreenFlashResult(
+      passed: passed,
+      sufficientData: true,
+      oppositeShift: false,
+      brightAmbient: false,
+      deltaRB: deltaRB,
+      normDeltaRB: normDeltaRB,
+      positiveZones: positiveZones,
+      avgLuma: avgLuma,
+      failureReason: passed
+          ? null
+          : 'No live light reflection detected — raise screen brightness slightly and avoid screen replay.',
+    );
+  }
+
+  static SkinColorSample _averageSamples(List<SkinColorSample> samples) {
+    double r = 0, g = 0, b = 0, y = 0, fh = 0, lc = 0, rc = 0;
+    for (final s in samples) {
+      r += s.meanR;
+      g += s.meanG;
+      b += s.meanB;
+      y += s.meanLuma;
+      fh += s.foreheadRMinusB;
+      lc += s.leftCheekRMinusB;
+      rc += s.rightCheekRMinusB;
+    }
+    final n = samples.length.toDouble();
+    return SkinColorSample(
+      meanR: r / n,
+      meanG: g / n,
+      meanB: b / n,
+      meanLuma: y / n,
+      foreheadRMinusB: fh / n,
+      leftCheekRMinusB: lc / n,
+      rightCheekRMinusB: rc / n,
+    );
+  }
+
+  /// Convenience wrapper for [CameraImage] streams.
+  static SkinColorSample? sampleSkinFromCameraImage(
+    CameraImage image, {
+    required Rect uprightBbox,
+    required int sensorOrientation,
+  }) {
+    final planes = image.planes
+        .map(
+          (p) => RawImagePlane(
+            bytes: p.bytes,
+            bytesPerRow: p.bytesPerRow,
+            bytesPerPixel: p.bytesPerPixel,
+          ),
+        )
+        .toList();
+    return sampleSkinFromPlanes(
+      planes: planes,
+      imageWidth: image.width,
+      imageHeight: image.height,
+      isBgra: image.format.group == ImageFormatGroup.bgra8888,
+      uprightBbox: uprightBbox,
+      sensorOrientation: sensorOrientation,
+    );
+  }
+
+  /// Samples forehead, left cheek, and right cheek RGB/luma directly from raw
+  /// camera image planes, mapping upright ML Kit [uprightBbox] coordinates back
+  /// to raw sensor buffer coordinates for [sensorOrientation] (0/90/180/270).
+  static SkinColorSample? sampleSkinFromPlanes({
+    required List<RawImagePlane> planes,
+    required int imageWidth,
+    required int imageHeight,
+    required bool isBgra,
+    required Rect uprightBbox,
+    required int sensorOrientation,
+  }) {
+    if (planes.isEmpty || imageWidth <= 0 || imageHeight <= 0) return null;
+    if (uprightBbox.width < 20 || uprightBbox.height < 20) return null;
+
+    final normalizedRot = ((sensorOrientation % 360) + 360) % 360;
+    final swapAxes = normalizedRot == 90 || normalizedRot == 270;
+    final uprightW = swapAxes ? imageHeight : imageWidth;
+    final uprightH = swapAxes ? imageWidth : imageHeight;
+
+    final fh = _sampleZone(
+      planes: planes,
+      imageWidth: imageWidth,
+      imageHeight: imageHeight,
+      uprightW: uprightW,
+      uprightH: uprightH,
+      isBgra: isBgra,
+      sensorRot: normalizedRot,
+      bbox: uprightBbox,
+      fxMin: 0.34,
+      fxMax: 0.66,
+      fyMin: 0.14,
+      fyMax: 0.28,
+    );
+    final lc = _sampleZone(
+      planes: planes,
+      imageWidth: imageWidth,
+      imageHeight: imageHeight,
+      uprightW: uprightW,
+      uprightH: uprightH,
+      isBgra: isBgra,
+      sensorRot: normalizedRot,
+      bbox: uprightBbox,
+      fxMin: 0.18,
+      fxMax: 0.36,
+      fyMin: 0.50,
+      fyMax: 0.68,
+    );
+    final rc = _sampleZone(
+      planes: planes,
+      imageWidth: imageWidth,
+      imageHeight: imageHeight,
+      uprightW: uprightW,
+      uprightH: uprightH,
+      isBgra: isBgra,
+      sensorRot: normalizedRot,
+      bbox: uprightBbox,
+      fxMin: 0.64,
+      fxMax: 0.82,
+      fyMin: 0.50,
+      fyMax: 0.68,
+    );
+
+    if (fh == null || lc == null || rc == null) return null;
+
+    return SkinColorSample(
+      meanR: (fh.$1 + lc.$1 + rc.$1) / 3.0,
+      meanG: (fh.$2 + lc.$2 + rc.$2) / 3.0,
+      meanB: (fh.$3 + lc.$3 + rc.$3) / 3.0,
+      meanLuma: (fh.$4 + lc.$4 + rc.$4) / 3.0,
+      foreheadRMinusB: fh.$1 - fh.$3,
+      leftCheekRMinusB: lc.$1 - lc.$3,
+      rightCheekRMinusB: rc.$1 - rc.$3,
+    );
+  }
+
+  /// Returns `(meanR, meanG, meanB, meanLuma)` for a normalized box inside [bbox].
+  static (double, double, double, double)? _sampleZone({
+    required List<RawImagePlane> planes,
+    required int imageWidth,
+    required int imageHeight,
+    required int uprightW,
+    required int uprightH,
+    required bool isBgra,
+    required int sensorRot,
+    required Rect bbox,
+    required double fxMin,
+    required double fxMax,
+    required double fyMin,
+    required double fyMax,
+  }) {
+    const grid = 4;
+    double sumR = 0, sumG = 0, sumB = 0, sumY = 0;
+    int count = 0;
+
+    for (int gy = 0; gy < grid; gy++) {
+      final fy = fyMin + (fyMax - fyMin) * ((gy + 0.5) / grid);
+      final uy = (bbox.top + fy * bbox.height).round().clamp(0, uprightH - 1);
+      for (int gx = 0; gx < grid; gx++) {
+        final fx = fxMin + (fxMax - fxMin) * ((gx + 0.5) / grid);
+        final ux = (bbox.left + fx * bbox.width).round().clamp(0, uprightW - 1);
+
+        late final int rx;
+        late final int ry;
+        switch (sensorRot) {
+          case 90:
+            rx = uy.clamp(0, imageWidth - 1);
+            ry = (imageHeight - 1 - ux).clamp(0, imageHeight - 1);
+            break;
+          case 180:
+            rx = (imageWidth - 1 - ux).clamp(0, imageWidth - 1);
+            ry = (imageHeight - 1 - uy).clamp(0, imageHeight - 1);
+            break;
+          case 270:
+            rx = (imageWidth - 1 - uy).clamp(0, imageWidth - 1);
+            ry = ux.clamp(0, imageHeight - 1);
+            break;
+          case 0:
+          default:
+            rx = ux.clamp(0, imageWidth - 1);
+            ry = uy.clamp(0, imageHeight - 1);
+            break;
+        }
+
+        final rgbY = _readPixelRgbY(
+          planes: planes,
+          width: imageWidth,
+          height: imageHeight,
+          isBgra: isBgra,
+          x: rx,
+          y: ry,
+        );
+        if (rgbY != null) {
+          sumR += rgbY.$1;
+          sumG += rgbY.$2;
+          sumB += rgbY.$3;
+          sumY += rgbY.$4;
+          count++;
+        }
+      }
+    }
+
+    if (count == 0) return null;
+    return (sumR / count, sumG / count, sumB / count, sumY / count);
+  }
+
+  static (double, double, double, double)? _readPixelRgbY({
+    required List<RawImagePlane> planes,
+    required int width,
+    required int height,
+    required bool isBgra,
+    required int x,
+    required int y,
+  }) {
+    if (isBgra && planes.length == 1) {
+      final p = planes[0];
+      final bpp = p.bytesPerPixel ?? 4;
+      final idx = y * p.bytesPerRow + x * bpp;
+      if (idx + 2 >= p.bytes.length) return null;
+      final b = p.bytes[idx].toDouble();
+      final g = p.bytes[idx + 1].toDouble();
+      final r = p.bytes[idx + 2].toDouble();
+      final luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      return (r, g, b, luma);
+    }
+
+    final yPlane = planes[0];
+    final yIdx = y * yPlane.bytesPerRow + x * (yPlane.bytesPerPixel ?? 1);
+    if (yIdx >= yPlane.bytes.length) return null;
+    final yVal = yPlane.bytes[yIdx].toDouble();
+
+    late final double uVal;
+    late final double vVal;
+
+    if (planes.length == 1) {
+      // Packed single-plane NV21 (Y plane followed by interleaved V, U pairs).
+      final yStride = yPlane.bytesPerRow;
+      final uvIdx = height * yStride + (y >> 1) * yStride + (x & ~1);
+      if (uvIdx + 1 >= yPlane.bytes.length) return null;
+      vVal = yPlane.bytes[uvIdx].toDouble();
+      uVal = yPlane.bytes[uvIdx + 1].toDouble();
+    } else if (planes.length == 2) {
+      // 2-plane NV21 (Y in plane 0, interleaved V, U in plane 1).
+      final uvPlane = planes[1];
+      final uvStride = uvPlane.bytesPerPixel ?? 2;
+      final uvIdx = (y >> 1) * uvPlane.bytesPerRow + (x >> 1) * uvStride;
+      if (uvIdx + 1 >= uvPlane.bytes.length) return null;
+      vVal = uvPlane.bytes[uvIdx].toDouble();
+      uVal = uvPlane.bytes[uvIdx + 1].toDouble();
+    } else {
+      // 3-plane YUV_420_888 (Y, U, V).
+      final uPlane = planes[1];
+      final vPlane = planes[2];
+      final uIdx = (y >> 1) * uPlane.bytesPerRow + (x >> 1) * (uPlane.bytesPerPixel ?? 1);
+      final vIdx = (y >> 1) * vPlane.bytesPerRow + (x >> 1) * (vPlane.bytesPerPixel ?? 1);
+      if (uIdx >= uPlane.bytes.length || vIdx >= vPlane.bytes.length) return null;
+      uVal = uPlane.bytes[uIdx].toDouble();
+      vVal = vPlane.bytes[vIdx].toDouble();
+    }
+
+    final vf = vVal - 128.0;
+    final uf = uVal - 128.0;
+    final r = (yVal + 1.402 * vf).clamp(0.0, 255.0);
+    final g = (yVal - 0.344136 * uf - 0.714136 * vf).clamp(0.0, 255.0);
+    final b = (yVal + 1.772 * uf).clamp(0.0, 255.0);
+    return (r, g, b, yVal);
   }
 }

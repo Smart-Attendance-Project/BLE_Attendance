@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 
+import 'ml/face_capture_overlay.dart';
 import 'ml/face_recognizer.dart';
 import 'ml/liveness_detector.dart';
 
@@ -59,14 +59,16 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   int _retriesLeft = 3;
   bool _matched = false;
   bool _processing = false;
-  bool _passiveFallback = false;
   List<List<double>>? _savedEmbeddings;
 
-  // Stream state
+  // Stream & screen-flash state
   bool _isStreamActive = false;
   bool _isProcessingFrame = false;
   bool _isCapturingStill = false;
   LivenessStreamFeedback? _streamFeedback;
+  ScreenFlashCoordinator? _flashCoordinator;
+  FlashColor? _activeFlashColor;
+  Rect? _lastFaceBbox;
 
   // -----------------------------------------------------------------------
   // Lifecycle
@@ -76,11 +78,27 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   void initState() {
     super.initState();
     _retriesLeft = widget.maxRetries;
+    _flashCoordinator = ScreenFlashCoordinator(
+      onPhaseColorChanged: (color, index, total) {
+        if (!mounted || _phase != _Phase.capturing || _isCapturingStill) return;
+        setState(() {
+          _activeFlashColor = color;
+          if (color != null) {
+            _statusText = 'Light check (${index + 1}/$total) — Hold still…';
+          }
+        });
+      },
+      onCompleted: (flashResult) {
+        if (!mounted || _phase != _Phase.capturing) return;
+        _captureAfterFlash(flashResult);
+      },
+    );
     _init();
   }
 
   @override
   void dispose() {
+    _flashCoordinator?.dispose();
     _stopImageStream();
     _cam?.dispose();
     _faceDetector.close();
@@ -117,7 +135,6 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
       await _recognizer.init();
       await _livenessDetector.init();
-      _passiveFallback = false;
       _livenessDetector.passiveEnabled = true;
 
       final cameras = await availableCameras();
@@ -173,12 +190,19 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
     try {
       await _cam!.startImageStream((CameraImage image) async {
-        if (!_isStreamActive ||
-            _isProcessingFrame ||
-            _isCapturingStill ||
-            _processing) {
+        if (!_isStreamActive || _isCapturingStill || _processing) {
           return;
         }
+        final flashCoord = _flashCoordinator;
+        if (flashCoord != null && flashCoord.isActive && _lastFaceBbox != null) {
+          flashCoord.handleStreamFrame(
+            image,
+            lastFaceBbox: _lastFaceBbox!,
+            sensorOrientation: _cam!.description.sensorOrientation,
+          );
+          return;
+        }
+        if (_isProcessingFrame) return;
         _isProcessingFrame = true;
 
         try {
@@ -198,20 +222,23 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
             luminance: luminance,
           );
 
-          if (mounted && _phase == _Phase.capturing && !_isCapturingStill) {
+          if (mounted &&
+              _phase == _Phase.capturing &&
+              !_isCapturingStill &&
+              !(flashCoord?.isActive ?? false)) {
+            _lastFaceBbox = feedback.face?.boundingBox;
             setState(() {
               _streamFeedback = feedback;
               _statusText = feedback.message;
             });
 
-            // Automatic capture: primary UIDAI passive path, blink fallback.
-            if (!_processing) {
-              if (feedback.passiveReady && !_passiveFallback) {
-                _onLivenessConfirmed(viaBlink: false);
-              } else if (feedback.status ==
-                  LivenessStreamStatus.passed) {
-                _onLivenessConfirmed(viaBlink: true);
-              }
+            // Trigger randomized Red/Blue screen-flash reflection check once
+            // aligned; never bypass still anti-spoofing after flash completes.
+            if (!_processing &&
+                _lastFaceBbox != null &&
+                (feedback.passiveReady ||
+                    feedback.status == LivenessStreamStatus.passed)) {
+              _startFlashCheck();
             }
           }
         } catch (e) {
@@ -239,22 +266,29 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   }
 
   // -----------------------------------------------------------------------
-  // Capture & Verification Execution
+  // Screen-Flash & Verification Execution
   // -----------------------------------------------------------------------
 
-  Future<void> _onLivenessConfirmed({bool viaBlink = true}) async {
+  void _startFlashCheck() {
     if (_processing || _isCapturingStill) return;
-    _isCapturingStill = true;
+    final coord = _flashCoordinator;
+    if (coord == null || coord.isActive || _lastFaceBbox == null) return;
+    coord.start();
+  }
 
+  Future<void> _captureAfterFlash(ScreenFlashResult flashResult) async {
+    if (_processing || _isCapturingStill) return;
+    if (!mounted || _cam == null || !_cam!.value.isInitialized) return;
+
+    _isCapturingStill = true;
     setState(() {
       _processing = true;
-      _statusText = viaBlink
-          ? '✅ Blink confirmed! Verifying identity…'
-          : '✅ Liveness confirmed! Verifying identity…';
+      _activeFlashColor = null;
+      _statusText = 'Verifying liveness & identity…';
     });
 
     await _stopImageStream();
-    await Future.delayed(const Duration(milliseconds: 150));
+    await Future.delayed(const Duration(milliseconds: 140));
 
     if (!mounted || _cam == null || !_cam!.value.isInitialized) {
       _processing = false;
@@ -264,11 +298,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
     try {
       final xFile = await _cam!.takePicture();
-      await _verifyPictureFile(
-        xFile,
-        isPassiveBlinkVerified: viaBlink,
-        allowBlinkFallback: !viaBlink,
-      );
+      await _verifyPictureFile(xFile, flashResult: flashResult);
     } catch (e) {
       _handleFailedAttempt('Capture error: ${_short(e)}');
     } finally {
@@ -276,40 +306,24 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
     }
   }
 
-  Future<void> _manualCaptureAndVerify() async {
+  void _manualCaptureAndVerify() {
     if (_cam == null || !_cam!.value.isInitialized) return;
     if (_savedEmbeddings == null || _savedEmbeddings!.isEmpty) return;
     if (_processing || _isCapturingStill) return;
+    if (_flashCoordinator?.isActive ?? false) return;
 
-    _isCapturingStill = true;
-    setState(() {
-      _processing = true;
-      _statusText = 'Verifying…';
-    });
-
-    await _stopImageStream();
-    await Future.delayed(const Duration(milliseconds: 150));
-
-    if (!mounted || _cam == null || !_cam!.value.isInitialized) {
-      _processing = false;
-      _isCapturingStill = false;
+    if (_lastFaceBbox == null) {
+      setState(() {
+        _statusText = 'Align your face inside the oval first.';
+      });
       return;
     }
-
-    try {
-      final xFile = await _cam!.takePicture();
-      await _verifyPictureFile(xFile, isPassiveBlinkVerified: false);
-    } catch (e) {
-      _handleFailedAttempt('Capture error: ${_short(e)}');
-    } finally {
-      _isCapturingStill = false;
-    }
+    _startFlashCheck();
   }
 
   Future<void> _verifyPictureFile(
     XFile xFile, {
-    required bool isPassiveBlinkVerified,
-    bool allowBlinkFallback = false,
+    required ScreenFlashResult flashResult,
   }) async {
     try {
       final bytes = await xFile.readAsBytes();
@@ -379,7 +393,8 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         return;
       }
 
-      // Secondary still-image texture check
+      // Enforce BOTH neural anti-spoofing (UIDAI + SilentFace) AND live
+      // randomized Red/Blue screen reflection — never allow blink bypass.
       final face = faces.first;
       final stillLiveness = _livenessDetector.check(
         fullImage,
@@ -393,36 +408,13 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         headEulerAngleZ: face.headEulerAngleZ,
       );
 
-      // A passive (non-blink) capture relies on the still UIDAI check. If it
-      // rejects the frame, fall back to the blink flow without spending a
-      // retry; the user can still prove liveness with a natural blink.
-      if (!isPassiveBlinkVerified && !stillLiveness.isLive) {
+      final livenessFailure =
+          evaluateCombinedLiveness(stillLiveness, flashResult);
+      if (livenessFailure != null) {
         try {
           await File(xFile.path).delete();
         } catch (_) {}
-
-        if (allowBlinkFallback) {
-          _passiveFallback = true;
-          _livenessDetector.passiveEnabled = false;
-          setState(() {
-            _phase = _Phase.capturing;
-            _processing = false;
-            _statusText =
-                'Passive check: ${stillLiveness.spoofType}. '
-                'Please blink naturally at the camera.';
-          });
-          Future.delayed(const Duration(milliseconds: 1200), () {
-            if (mounted && _phase == _Phase.capturing && !_processing) {
-              _startImageStream();
-            }
-          });
-          return;
-        }
-
-        _handleFailedAttempt(
-          'Liveness check failed (${stillLiveness.spoofType}). '
-          'Please blink naturally at the camera.',
-        );
+        _handleFailedAttempt(livenessFailure);
         return;
       }
 
@@ -467,11 +459,14 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   }
 
   void _handleFailedAttempt(String message) {
+    _flashCoordinator?.cancel();
     _retriesLeft--;
     if (_retriesLeft <= 0) {
       setState(() {
         _phase = _Phase.result;
         _processing = false;
+        _activeFlashColor = null;
+        _lastFaceBbox = null;
         _statusText = '❌ Verification failed. No retries left.';
       });
       Future.delayed(const Duration(seconds: 2), () {
@@ -481,6 +476,8 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       setState(() {
         _phase = _Phase.capturing;
         _processing = false;
+        _activeFlashColor = null;
+        _lastFaceBbox = null;
         _statusText = '$message\nRetries left: $_retriesLeft — try again.';
       });
 
@@ -502,46 +499,20 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   // Build UI
   // -----------------------------------------------------------------------
 
-  Color _resolveOverlayColor(ColorScheme cs) {
-    if (_matched) return const Color(0xFF16A34A);
-    if (_retriesLeft <= 0) return Colors.red;
-
-    final fb = _streamFeedback;
-    if (fb == null) return Colors.white54;
-
-    switch (fb.status) {
-      case LivenessStreamStatus.passed:
-        return const Color(0xFF16A34A);
-      case LivenessStreamStatus.blinkInProgress:
-        return Colors.cyanAccent;
-      case LivenessStreamStatus.faceReady:
-        return Colors.lightBlueAccent;
-      case LivenessStreamStatus.tooFar:
-      case LivenessStreamStatus.tooClose:
-      case LivenessStreamStatus.lookStraight:
-      case LivenessStreamStatus.tiltHead:
-      case LivenessStreamStatus.offCenter:
-        return Colors.amber;
-      case LivenessStreamStatus.noFace:
-        return Colors.white54;
-      case LivenessStreamStatus.multipleFaces:
-      case LivenessStreamStatus.tooDark:
-      case LivenessStreamStatus.tooBright:
-        return Colors.redAccent;
-      case LivenessStreamStatus.initialising:
-        return Colors.white54;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final overlayColor = _resolveOverlayColor(cs);
+    final overlayColor = resolveLivenessOverlayColor(
+      _streamFeedback,
+      success: _matched,
+      failed: _retriesLeft <= 0,
+      activeFlash: _activeFlashColor,
+    );
+    final scaffoldBg = _activeFlashColor?.screenColor ?? Colors.black;
 
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: scaffoldBg,
       appBar: AppBar(
-        backgroundColor: Colors.black,
+        backgroundColor: scaffoldBg,
         foregroundColor: Colors.white,
         title: const Text(
           'Verify Face',
@@ -593,13 +564,14 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
                 borderRadius: BorderRadius.circular(16),
                 child: CameraPreview(_cam!),
               ),
-              // Dynamic Oval Overlay with progress arc
+              // Dynamic Oval Overlay with progress arc + optional flash surround
               IgnorePointer(
                 child: CustomPaint(
                   size: Size.infinite,
-                  painter: _OvalOverlayPainter(
+                  painter: FaceOvalOverlayPainter(
                     color: overlayColor,
                     progress: progress,
+                    activeFlash: _activeFlashColor,
                   ),
                 ),
               ),
@@ -641,7 +613,8 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
                           child: LinearProgressIndicator(
                             value: progress,
                             backgroundColor: Colors.white24,
-                            valueColor: AlwaysStoppedAnimation<Color>(overlayColor),
+                            valueColor:
+                                AlwaysStoppedAnimation<Color>(overlayColor),
                             minHeight: 4,
                           ),
                         ),
@@ -651,57 +624,15 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
                 ),
               ),
 
-              // Top instruction card: explicit blinking guidance
+              // Top guidance banner
               Positioned(
                 top: 16,
                 left: 16,
                 right: 124,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withAlpha(190),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: Colors.amber.withAlpha(180),
-                      width: 1.2,
-                    ),
-                  ),
-                  child: const Row(
-                    children: [
-                      Icon(
-                        Icons.remove_red_eye_rounded,
-                        color: Colors.amber,
-                        size: 20,
-                      ),
-                      SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              'Blink Eyes to Verify',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            Text(
-                              'Align in oval & BLINK naturally',
-                              style: TextStyle(
-                                color: Colors.white70,
-                                fontSize: 10,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                child: LivenessGuidanceBanner(
+                  activeFlash: _activeFlashColor,
+                  title: 'Live Face Check',
+                  subtitle: 'Align in oval — checks light automatically',
                 ),
               ),
 
@@ -734,14 +665,17 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
           ),
         ),
 
-        // Optional Manual Scan Button (Fallback)
+        // Optional Manual Trigger (still runs Screen-Flash + full anti-spoof)
         Padding(
           padding: const EdgeInsets.all(24),
           child: _phase == _Phase.capturing
               ? SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
-                    onPressed: _processing ? null : _manualCaptureAndVerify,
+                    onPressed: (_processing ||
+                            (_flashCoordinator?.isActive ?? false))
+                        ? null
+                        : _manualCaptureAndVerify,
                     icon: _processing
                         ? const SizedBox(
                             width: 20,
@@ -752,7 +686,11 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
                             ),
                           )
                         : const Icon(Icons.face_rounded),
-                    label: Text(_processing ? 'Verifying…' : 'Scan Face Manually'),
+                    label: Text(
+                      (_flashCoordinator?.isActive ?? false)
+                          ? 'Checking Light…'
+                          : (_processing ? 'Verifying…' : 'Scan Face Manually'),
+                    ),
                     style: FilledButton.styleFrom(
                       padding: const EdgeInsets.symmetric(vertical: 14),
                       textStyle: const TextStyle(
@@ -767,61 +705,4 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       ],
     );
   }
-}
-
-// ---------------------------------------------------------------------------
-// Oval overlay painter
-// ---------------------------------------------------------------------------
-
-class _OvalOverlayPainter extends CustomPainter {
-  _OvalOverlayPainter({
-    required this.color,
-    this.progress = 0.0,
-  });
-
-  final Color color;
-  final double progress;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    final ovalRect = Rect.fromCenter(
-      center: Offset(size.width / 2, size.height * 0.42),
-      width: size.width * 0.65,
-      height: size.height * 0.52,
-    );
-
-    // Dimmed background
-    final bgPaint = Paint()..color = Colors.black.withAlpha(130);
-    final ovalPath = Path()..addOval(ovalRect);
-    final bgPath = Path()
-      ..addRect(rect)
-      ..addPath(ovalPath, Offset.zero);
-    bgPath.fillType = PathFillType.evenOdd;
-    canvas.drawPath(bgPath, bgPaint);
-
-    // Main oval border
-    final borderPaint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.5;
-    canvas.drawOval(ovalRect, borderPaint);
-
-    // Progress arc around the oval
-    if (progress > 0.0 && progress < 1.0) {
-      final progressPaint = Paint()
-        ..color = Colors.white
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 4.5
-        ..strokeCap = StrokeCap.round;
-
-      // Draw arc sweeping around oval
-      final sweepAngle = 2 * pi * progress;
-      canvas.drawArc(ovalRect, -pi / 2, sweepAngle, false, progressPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _OvalOverlayPainter old) =>
-      old.color != color || old.progress != progress;
 }
