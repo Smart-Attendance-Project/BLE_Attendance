@@ -35,10 +35,33 @@ class OfflineAttendanceDetailsPage extends StatefulWidget {
       _OfflineAttendanceDetailsPageState();
 }
 
+const Color _kNavyPrimary = Color(0xFF0F294A);
+const Color _kCobaltAccent = Color(0xFF1565C0);
+const Color _kEmeraldSuccess = Color(0xFF15803D);
+const Color _kEmeraldSoft = Color(0xFFF0FDF4);
+const Color _kEmeraldBorder = Color(0xFFBBF7D0);
+const Color _kAmberWarning = Color(0xFFB45309);
+const Color _kAmberSoft = Color(0xFFFFFBEB);
+const Color _kAmberBorder = Color(0xFFFDE68A);
+const Color _kCrimsonDanger = Color(0xFFB91C1C);
+const Color _kCrimsonSoft = Color(0xFFFEF2F2);
+const Color _kCrimsonBorder = Color(0xFFFECACA);
+const Color _kCanvasBg = Color(0xFFF6F8FB);
+const Color _kBorderHairline = Color(0xFFE2E8F0);
+const Color _kMutedSlate = Color(0xFF64748B);
+
 class _OfflineAttendanceDetailsPageState
     extends State<OfflineAttendanceDetailsPage> {
   AttendanceFilter _filter = AttendanceFilter.all;
   bool _uploading = false;
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _searchQuery = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
 
   List<Map<String, dynamic>> get _allStudents {
     final raw = widget.session['decisions'];
@@ -54,15 +77,25 @@ class _OfflineAttendanceDetailsPageState
   }
 
   List<Map<String, dynamic>> get _filteredStudents {
-    final list = _allStudents;
-    switch (_filter) {
-      case AttendanceFilter.present:
-        return list.where((s) => s['is_present'] == true).toList();
-      case AttendanceFilter.absent:
-        return list.where((s) => s['is_present'] != true).toList();
-      case AttendanceFilter.all:
-        return list;
-    }
+    final q = _searchQuery.trim().toLowerCase();
+    return _allStudents.where((s) {
+      switch (_filter) {
+        case AttendanceFilter.present:
+          if (s['is_present'] != true) return false;
+          break;
+        case AttendanceFilter.absent:
+          if (s['is_present'] == true) return false;
+          break;
+        case AttendanceFilter.all:
+          break;
+      }
+      if (q.isNotEmpty) {
+        final sid = (s['student_id'] ?? s['id'] ?? '').toString().toLowerCase();
+        final sname = (s['student_name'] ?? '').toString().toLowerCase();
+        if (!sid.contains(q) && !sname.contains(q)) return false;
+      }
+      return true;
+    }).toList();
   }
 
   int get _presentCount =>
@@ -102,28 +135,35 @@ class _OfflineAttendanceDetailsPageState
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final subject = widget.session['subject'] ?? 'Lecture';
+    final subject = (widget.session['subject'] ?? 'Lecture').toString();
     final savedAt = widget.session['savedAt']?.toString();
-
     final filtered = _filteredStudents;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF0F0F5),
+      backgroundColor: _kCanvasBg,
       appBar: AppBar(
         title: Text(
           '$subject Attendance',
-          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
+          style: const TextStyle(
+            fontWeight: FontWeight.w800,
+            fontSize: 18,
+            color: _kNavyPrimary,
+          ),
         ),
-        backgroundColor: cs.primary,
-        foregroundColor: Colors.white,
+        backgroundColor: Colors.white,
+        foregroundColor: _kNavyPrimary,
+        surfaceTintColor: Colors.white,
         elevation: 0,
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, thickness: 1, color: _kBorderHairline),
+        ),
       ),
       body: Column(
         children: [
           // ── Session Header info ──
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
             color: Colors.white,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -132,57 +172,102 @@ class _OfflineAttendanceDetailsPageState
                   children: [
                     Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.orange.shade50,
-                        borderRadius: BorderRadius.circular(6),
+                        horizontal: 8,
+                        vertical: 4,
                       ),
-                      child: Text(
+                      decoration: BoxDecoration(
+                        color: _kAmberSoft,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: _kAmberBorder),
+                      ),
+                      child: const Text(
                         'Offline Record',
                         style: TextStyle(
                           fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.orange.shade900,
+                          fontWeight: FontWeight.w700,
+                          color: _kAmberWarning,
                         ),
                       ),
                     ),
                     const Spacer(),
                     Text(
                       _formatDateTime(savedAt),
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontSize: 12,
-                        color: Colors.grey.shade600,
+                        color: _kMutedSlate,
                       ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 12),
-                // Summary counts
+                // Summary counts (NO horizontal green bar)
                 Row(
                   children: [
                     _buildStatCard(
                       label: 'Total',
                       count: _allStudents.length,
-                      color: cs.primary,
+                      color: _kNavyPrimary,
                       icon: Icons.people_outline,
                     ),
                     const SizedBox(width: 8),
                     _buildStatCard(
                       label: 'Present',
                       count: _presentCount,
-                      color: Colors.green.shade700,
+                      color: _kEmeraldSuccess,
                       icon: Icons.check_circle_outline,
                     ),
                     const SizedBox(width: 8),
                     _buildStatCard(
                       label: 'Absent',
                       count: _absentCount,
-                      color: Colors.red.shade700,
+                      color: _kCrimsonDanger,
                       icon: Icons.cancel_outlined,
                     ),
                   ],
                 ),
                 const SizedBox(height: 12),
+                // Quick roll / name search
+                TextField(
+                  controller: _searchCtrl,
+                  onChanged: (v) => setState(() => _searchQuery = v),
+                  decoration: InputDecoration(
+                    hintText: 'Search roll no. or name',
+                    hintStyle: const TextStyle(fontSize: 13),
+                    prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                    suffixIcon: _searchQuery.isNotEmpty
+                        ? IconButton(
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                          )
+                        : null,
+                    isDense: true,
+                    filled: true,
+                    fillColor: _kCanvasBg,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: _kBorderHairline),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: _kBorderHairline),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(
+                        color: _kCobaltAccent,
+                        width: 1.5,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
                 // Top filter segmented tabs
                 SizedBox(
                   width: double.infinity,
@@ -210,7 +295,7 @@ class _OfflineAttendanceDetailsPageState
               ],
             ),
           ),
-          const Divider(height: 1),
+          const Divider(height: 1, color: _kBorderHairline),
 
           // ── Students List ──
           Expanded(
@@ -219,14 +304,19 @@ class _OfflineAttendanceDetailsPageState
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.person_search_outlined,
-                            size: 48, color: Colors.grey.shade400),
+                        Icon(
+                          Icons.person_search_outlined,
+                          size: 48,
+                          color: Colors.grey.shade400,
+                        ),
                         const SizedBox(height: 8),
                         Text(
-                          'No students match "${_filter.name.toUpperCase()}"',
-                          style: TextStyle(
+                          _searchQuery.isNotEmpty
+                              ? 'No matching students'
+                              : 'No students match "${_filter.name.toUpperCase()}"',
+                          style: const TextStyle(
                             fontSize: 14,
-                            color: Colors.grey.shade600,
+                            color: _kMutedSlate,
                           ),
                         ),
                       ],
@@ -234,7 +324,9 @@ class _OfflineAttendanceDetailsPageState
                   )
                 : ListView.builder(
                     padding: const EdgeInsets.symmetric(
-                        horizontal: 16, vertical: 12),
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
                     itemCount: filtered.length,
                     itemBuilder: (context, index) {
                       final s = filtered[index];
@@ -245,38 +337,42 @@ class _OfflineAttendanceDetailsPageState
                         s['student_name']?.toString(),
                       );
                       final isPresent = s['is_present'] == true;
-                      final hits = s['hits'] ?? 0;
-                      final total = s['total'] ?? 0;
+                      final hits = (s['hits'] as num?)?.toInt() ?? 0;
+                      final total = (s['total'] as num?)?.toInt() ?? 0;
                       final verified = s['verified'] == true;
+                      final ratio = total > 0
+                          ? (hits / total).clamp(0.0, 1.0)
+                          : (isPresent ? 1.0 : 0.0);
 
                       return Card(
                         margin: const EdgeInsets.only(bottom: 8),
                         elevation: 0,
+                        color: Colors.white,
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(14),
                           side: BorderSide(
                             color: isPresent
-                                ? Colors.green.shade200
-                                : Colors.red.shade200,
+                                ? _kEmeraldBorder
+                                : _kCrimsonBorder,
                           ),
                         ),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 10),
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
                           child: Row(
                             children: [
                               CircleAvatar(
                                 radius: 18,
                                 backgroundColor: isPresent
-                                    ? Colors.green.shade50
-                                    : Colors.red.shade50,
+                                    ? _kEmeraldSoft
+                                    : _kCrimsonSoft,
                                 child: Icon(
-                                  isPresent
-                                      ? Icons.check
-                                      : Icons.close_rounded,
+                                  isPresent ? Icons.check : Icons.close_rounded,
                                   color: isPresent
-                                      ? Colors.green.shade700
-                                      : Colors.red.shade700,
+                                      ? _kEmeraldSuccess
+                                      : _kCrimsonDanger,
                                   size: 18,
                                 ),
                               ),
@@ -290,14 +386,15 @@ class _OfflineAttendanceDetailsPageState
                                       style: const TextStyle(
                                         fontWeight: FontWeight.w700,
                                         fontSize: 14,
+                                        color: _kNavyPrimary,
                                       ),
                                     ),
                                     if (studentName != null)
                                       Text(
                                         studentName,
-                                        style: TextStyle(
+                                        style: const TextStyle(
                                           fontSize: 12,
-                                          color: Colors.grey.shade600,
+                                          color: _kMutedSlate,
                                         ),
                                       ),
                                   ],
@@ -308,12 +405,19 @@ class _OfflineAttendanceDetailsPageState
                                 children: [
                                   Container(
                                     padding: const EdgeInsets.symmetric(
-                                        horizontal: 8, vertical: 3),
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
                                     decoration: BoxDecoration(
                                       color: isPresent
-                                          ? Colors.green.shade100
-                                          : Colors.red.shade100,
-                                      borderRadius: BorderRadius.circular(6),
+                                          ? _kEmeraldSoft
+                                          : _kCrimsonSoft,
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(
+                                        color: isPresent
+                                            ? _kEmeraldBorder
+                                            : _kCrimsonBorder,
+                                      ),
                                     ),
                                     child: Text(
                                       isPresent ? 'Present' : 'Absent',
@@ -321,8 +425,8 @@ class _OfflineAttendanceDetailsPageState
                                         fontSize: 11,
                                         fontWeight: FontWeight.w700,
                                         color: isPresent
-                                          ? Colors.green.shade900
-                                          : Colors.red.shade900,
+                                            ? _kEmeraldSuccess
+                                            : _kCrimsonDanger,
                                       ),
                                     ),
                                   ),
@@ -334,9 +438,9 @@ class _OfflineAttendanceDetailsPageState
                                         total > 0
                                             ? '$hits / $total hits'
                                             : '$hits hits',
-                                        style: TextStyle(
+                                        style: const TextStyle(
                                           fontSize: 11,
-                                          color: Colors.grey.shade600,
+                                          color: _kMutedSlate,
                                         ),
                                       ),
                                       if (verified) ...[
@@ -344,12 +448,25 @@ class _OfflineAttendanceDetailsPageState
                                         const Icon(
                                           Icons.verified_rounded,
                                           size: 14,
-                                          color: Colors.blue,
+                                          color: _kCobaltAccent,
                                         ),
                                       ],
                                     ],
                                   ),
                                 ],
+                              ),
+                              const SizedBox(width: 10),
+                              SizedBox(
+                                width: 24,
+                                height: 24,
+                                child: CircularProgressIndicator(
+                                  value: ratio,
+                                  strokeWidth: 2.8,
+                                  backgroundColor: _kBorderHairline,
+                                  color: ratio >= 0.75
+                                      ? _kEmeraldSuccess
+                                      : Colors.orange,
+                                ),
                               ),
                             ],
                           ),
@@ -361,29 +478,43 @@ class _OfflineAttendanceDetailsPageState
 
           // ── Bottom Upload Button ──
           if (widget.onUpload != null)
-            SafeArea(
-              child: Container(
-                padding: const EdgeInsets.all(16),
+            Container(
+              decoration: const BoxDecoration(
                 color: Colors.white,
-                child: SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _uploading ? null : _handleUpload,
-                    icon: _uploading
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(Icons.cloud_upload_outlined),
-                    label: Text(
-                      _uploading
-                          ? 'Uploading...'
-                          : 'Upload Attendance to Server',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
+                border: Border(top: BorderSide(color: _kBorderHairline)),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _kNavyPrimary,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      onPressed: _uploading ? null : _handleUpload,
+                      icon: _uploading
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.cloud_upload_outlined),
+                      label: Text(
+                        _uploading
+                            ? 'Uploading...'
+                            : 'Upload Attendance to Server',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
                     ),
                   ),
                 ),
@@ -542,43 +673,85 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-
     return Scaffold(
-      backgroundColor: const Color(0xFFF0F0F5),
+      backgroundColor: _kCanvasBg,
       appBar: AppBar(
-        title: const Text(
-          'Offline Attendance Sessions',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        backgroundColor: cs.primary,
-        foregroundColor: Colors.white,
+        backgroundColor: Colors.white,
+        foregroundColor: _kNavyPrimary,
         elevation: 0,
+        scrolledUnderElevation: 0,
+        surfaceTintColor: Colors.transparent,
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, thickness: 1, color: _kBorderHairline),
+        ),
+        title: const Text(
+          'Offline Attendance',
+          style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+            color: _kNavyPrimary,
+          ),
+        ),
       ),
       body: _sessions.isEmpty
           ? Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.cloud_done_outlined,
-                      size: 64, color: Colors.green.shade400),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'All Attendance Uploaded',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 72,
+                      height: 72,
+                      decoration: BoxDecoration(
+                        color: _kEmeraldSoft,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: _kEmeraldBorder),
+                      ),
+                      child: const Icon(
+                        Icons.cloud_done_outlined,
+                        size: 36,
+                        color: _kEmeraldSuccess,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'No pending offline attendance records found.',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: Colors.grey.shade600,
+                    const SizedBox(height: 16),
+                    const Text(
+                      'All Attendance Uploaded',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: _kNavyPrimary,
+                      ),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 6),
+                    const Text(
+                      'No pending offline attendance records found.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: _kMutedSlate,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    FilledButton(
+                      onPressed: () => Navigator.maybePop(context),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _kNavyPrimary,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 20, vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      child: const Text(
+                        'Back to Dashboard',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             )
           : ListView.builder(
@@ -586,18 +759,29 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
               itemCount: _sessions.length,
               itemBuilder: (context, index) {
                 final session = _sessions[index];
-                final subject = session['subject'] ?? 'Lecture';
+                final subject = (session['subject'] ?? 'Lecture').toString();
                 final sessionId = (session['sessionId'] ?? '').toString();
                 final savedAt = session['savedAt']?.toString();
                 final rawDecisions = session['decisions'];
                 final count = (rawDecisions is List) ? rawDecisions.length : 0;
+                int presentCount = 0;
+                if (rawDecisions is List) {
+                  for (final item in rawDecisions) {
+                    if (item is Map &&
+                        (item['is_present'] == true ||
+                            item['present'] == true)) {
+                      presentCount++;
+                    }
+                  }
+                }
+                final absentCount = count - presentCount;
                 final isUploading = _uploadingIds.contains(sessionId);
 
                 return Card(
-                  margin: const EdgeInsets.only(bottom: 16),
+                  margin: const EdgeInsets.only(bottom: 14),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(16),
-                    side: BorderSide(color: Colors.orange.shade300),
+                    side: const BorderSide(color: _kBorderHairline),
                   ),
                   elevation: 0,
                   color: Colors.white,
@@ -606,18 +790,19 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        // Header
                         Row(
                           children: [
                             Container(
-                              padding: const EdgeInsets.all(8),
+                              width: 44,
+                              height: 44,
                               decoration: BoxDecoration(
-                                color: Colors.orange.shade50,
-                                borderRadius: BorderRadius.circular(10),
+                                color: _kAmberSoft,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: _kAmberBorder),
                               ),
-                              child: Icon(
+                              child: const Icon(
                                 Icons.cloud_off_rounded,
-                                color: Colors.orange.shade800,
+                                color: _kAmberWarning,
                                 size: 22,
                               ),
                             ),
@@ -631,14 +816,16 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                                     style: const TextStyle(
                                       fontSize: 16,
                                       fontWeight: FontWeight.w700,
+                                      color: _kNavyPrimary,
                                     ),
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
                                     '$count student${count == 1 ? '' : 's'}',
-                                    style: TextStyle(
+                                    style: const TextStyle(
                                       fontSize: 12,
-                                      color: Colors.grey.shade600,
+                                      fontWeight: FontWeight.w500,
+                                      color: _kMutedSlate,
                                     ),
                                   ),
                                 ],
@@ -646,28 +833,39 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 10),
-
-                        // Date and Time
+                        const SizedBox(height: 12),
                         Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 6),
+                              horizontal: 12, vertical: 9),
                           decoration: BoxDecoration(
-                            color: Colors.grey.shade100,
-                            borderRadius: BorderRadius.circular(8),
+                            color: _kCanvasBg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: _kBorderHairline),
                           ),
-                          child: Text(
-                            _formatDateTime(savedAt),
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.grey.shade800,
-                            ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _formatDateTime(savedAt),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: _kNavyPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '$presentCount Present \u00B7 $absentCount Absent',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: _kMutedSlate,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                         const SizedBox(height: 14),
-
-                        // Two main options/buttons: Show and Upload
                         Row(
                           children: [
                             Expanded(
@@ -703,8 +901,14 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                                       },
                                 icon: const Icon(Icons.visibility_outlined,
                                     size: 18),
-                                label: const Text('Show'),
+                                label: const Text(
+                                  'Show',
+                                  style: TextStyle(fontWeight: FontWeight.w600),
+                                ),
                                 style: OutlinedButton.styleFrom(
+                                  foregroundColor: _kNavyPrimary,
+                                  side:
+                                      const BorderSide(color: _kBorderHairline),
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 12),
                                   shape: RoundedRectangleBorder(
@@ -731,11 +935,15 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                                     : const Icon(Icons.cloud_upload_outlined,
                                         size: 18),
                                 label: Text(
-                                    isUploading ? 'Uploading...' : 'Upload'),
+                                  isUploading ? 'Uploading...' : 'Upload',
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w600),
+                                ),
                                 style: FilledButton.styleFrom(
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 12),
-                                  backgroundColor: Colors.orange.shade800,
+                                  backgroundColor: _kNavyPrimary,
+                                  foregroundColor: Colors.white,
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(10),
                                   ),
@@ -744,8 +952,8 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                             ),
                             const SizedBox(width: 6),
                             IconButton(
-                              icon: Icon(Icons.delete_outline_rounded,
-                                  color: Colors.red.shade400, size: 20),
+                              icon: const Icon(Icons.delete_outline_rounded,
+                                  color: _kCrimsonDanger, size: 20),
                               tooltip: 'Discard',
                               onPressed: isUploading
                                   ? null
@@ -766,7 +974,8 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                                             ),
                                             FilledButton(
                                               style: FilledButton.styleFrom(
-                                                  backgroundColor: Colors.red),
+                                                  backgroundColor:
+                                                      _kCrimsonDanger),
                                               onPressed: () =>
                                                   Navigator.pop(ctx, true),
                                               child: const Text('Discard'),
