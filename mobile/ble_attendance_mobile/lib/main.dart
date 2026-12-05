@@ -494,18 +494,54 @@ class _TeacherPageState extends State<TeacherPage>
   // Local student detection tally
   final Map<String, _StudentTally> _studentTallies = {};
 
-  // Pending (offline) attendance — populated when submit fails
-  Map<String, dynamic>? _pendingAttendance; // {sessionId, subject, decisions, totalHits}
+  // Pending (offline) attendance queue — auto-uploaded after session ends
   List<Map<String, dynamic>> _pendingAttendances = [];
+  final ValueNotifier<List<Map<String, dynamic>>> _pendingAttendancesNotifier =
+      ValueNotifier<List<Map<String, dynamic>>>(const []);
+  late final OfflinePendingSyncController _pendingSyncController;
+  bool _teacherBootstrapped = false;
+
+  void _setPendingAttendances(List<Map<String, dynamic>> updated) {
+    final copy = updated.map((e) => Map<String, dynamic>.from(e)).toList();
+    _pendingAttendances = copy;
+    _pendingAttendancesNotifier.value = List.unmodifiable(copy);
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _pendingSyncController = OfflinePendingSyncController(
+      isSessionActive: () => _sessionId != null,
+      getPendingSessions: () => _pendingAttendances,
+      uploadSession: _uploadPendingRecordCore,
+      retryInterval: const Duration(seconds: 12),
+      shouldAbortBatchOnError: (error) {
+        if (error is DioException) {
+          final code = error.response?.statusCode;
+          // Bad/missing single record should not stall valid queued sessions,
+          // while connectivity, 409 conflicts, auth, or 5xx should stop & retry.
+          if (code == 400 || code == 404 || code == 422) {
+            return false;
+          }
+        }
+        return true;
+      },
+      onAutoUploadSuccess: (uploadedCount) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Uploaded $uploadedCount offline attendance session'
+              '${uploadedCount > 1 ? 's' : ''} ✓',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      },
+    );
     _initForegroundTask();
-    _loadTodaySchedule();
-    _loadActiveSession();
-    _loadPendingAttendance();
+    _bootstrapTeacher();
     // Refresh schedule + active session every 30s (date-aware — see
     // _loadTodaySchedule for the day-change logic)
     _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
@@ -520,19 +556,42 @@ class _TeacherPageState extends State<TeacherPage>
     });
   }
 
+  Future<void> _bootstrapTeacher() async {
+    await Future.wait([
+      _loadTodaySchedule(),
+      _loadActiveSession(),
+      _loadPendingAttendance(),
+    ]);
+    _teacherBootstrapped = true;
+    if (mounted) {
+      _pendingSyncController.reconcile(tryImmediately: true);
+    }
+  }
+
+  Future<void> _refreshDashboard() async {
+    await _loadTodaySchedule();
+    if (_sessionId == null) {
+      await _loadActiveSession();
+    }
+    if (mounted) {
+      _pendingSyncController.reconcile(tryImmediately: true);
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Refresh schedule and session whenever the app comes back to foreground
     // (e.g. teacher switches away and returns, or phone was sleeping).
     if (state == AppLifecycleState.resumed) {
-      _loadTodaySchedule();
-      if (_sessionId == null) _loadActiveSession();
+      _refreshDashboard();
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _pendingSyncController.dispose();
+    _pendingAttendancesNotifier.dispose();
     _blePeripheral.stop();
     _scanSub?.cancel();
     _scanRetryTimer?.cancel();
@@ -580,6 +639,11 @@ class _TeacherPageState extends State<TeacherPage>
         key: 'cached_teacher_today_slots_date',
         value: today,
       );
+      if (_teacherBootstrapped &&
+          _sessionId == null &&
+          _pendingAttendances.isNotEmpty) {
+        _pendingSyncController.reconcile(tryImmediately: true);
+      }
     } catch (_) {
       if (_todaySlots.isEmpty) {
         try {
@@ -635,8 +699,7 @@ class _TeacherPageState extends State<TeacherPage>
       }
       if (mounted) {
         setState(() {
-          _pendingAttendances = loaded;
-          _pendingAttendance = loaded.isNotEmpty ? loaded.first : null;
+          _setPendingAttendances(loaded);
         });
       }
     } catch (_) {}
@@ -674,10 +737,10 @@ class _TeacherPageState extends State<TeacherPage>
     );
     if (mounted) {
       setState(() {
-        _pendingAttendances = current;
-        _pendingAttendance = data;
+        _setPendingAttendances(current);
       });
     }
+    _pendingSyncController.reconcile();
   }
 
   Future<void> _replacePendingSessionId({
@@ -704,8 +767,7 @@ class _TeacherPageState extends State<TeacherPage>
     }
     if (mounted) {
       setState(() {
-        _pendingAttendances = current;
-        _pendingAttendance = current.isNotEmpty ? current.first : null;
+        _setPendingAttendances(current);
       });
     }
   }
@@ -719,70 +781,69 @@ class _TeacherPageState extends State<TeacherPage>
     );
     if (current.isEmpty) {
       await _storage.delete(key: _kPendingAttendanceKey);
-      if (mounted) {
-        setState(() {
-          _pendingAttendances = [];
-          _pendingAttendance = null;
-        });
-      }
     } else {
       await _storage.write(
         key: _kPendingAttendanceKey,
         value: jsonEncode(current.first),
       );
-      if (mounted) {
-        setState(() {
-          _pendingAttendances = current;
-          _pendingAttendance = current.first;
-        });
+    }
+    if (mounted) {
+      setState(() {
+        _setPendingAttendances(current);
+      });
+    }
+    _pendingSyncController.reconcile();
+  }
+
+  Future<void> _uploadPendingRecordCore(Map<String, dynamic> session) async {
+    var sessionId = (session['sessionId'] ?? '').toString();
+    final assignmentId = session['assignmentId'] as int?;
+    final subject = (session['subject'] as String?) ?? 'Lecture';
+    final decisions = (session['decisions'] as List)
+        .cast<Map<String, dynamic>>();
+
+    // If the session was started offline without a server session ID,
+    // create the server session now that network is available.
+    if (sessionId.startsWith('offline-') || sessionId.startsWith('local-')) {
+      if (assignmentId != null) {
+        final newSession = await widget.api.startSession(
+          subject,
+          assignmentId: assignmentId,
+          startsAt: session['startedAt']?.toString(),
+        );
+        final createdId = newSession['id'] as String;
+        await _replacePendingSessionId(
+          oldSessionId: sessionId,
+          newSessionId: createdId,
+        );
+        session['sessionId'] = createdId;
+        sessionId = createdId;
+      } else {
+        throw Exception('Missing assignment ID to create server session.');
       }
     }
+
+    await widget.api.batchSubmitAttendance(sessionId, decisions);
+    // If submit succeeds, try to end the session too (it may already be
+    // ended from a partial failure — 404 is fine).
+    try {
+      await widget.api.endSession(
+        sessionId,
+        endsAt: session['savedAt']?.toString(),
+      );
+    } on DioException catch (e) {
+      if (e.response?.statusCode != 404) rethrow;
+    }
+
+    await _discardSpecificPendingAttendance(sessionId);
   }
 
   Future<void> _uploadSpecificPendingAttendance(
-      Map<String, dynamic> session) async {
+    Map<String, dynamic> session,
+  ) async {
     setState(() => _loading = true);
     try {
-      var sessionId = session['sessionId'] as String;
-      final assignmentId = session['assignmentId'] as int?;
-      final subject = (session['subject'] as String?) ?? 'Lecture';
-      final decisions =
-          (session['decisions'] as List).cast<Map<String, dynamic>>();
-
-      // If the session was started offline without a server session ID,
-      // create the server session now that network is available.
-      if (sessionId.startsWith('offline-') || sessionId.startsWith('local-')) {
-        if (assignmentId != null) {
-          final newSession = await widget.api.startSession(
-            subject,
-            assignmentId: assignmentId,
-            startsAt: session['startedAt']?.toString(),
-          );
-          final createdId = newSession['id'] as String;
-          await _replacePendingSessionId(
-            oldSessionId: sessionId,
-            newSessionId: createdId,
-          );
-          session['sessionId'] = createdId;
-          sessionId = createdId;
-        } else {
-          throw Exception('Missing assignment ID to create server session.');
-        }
-      }
-
-      await widget.api.batchSubmitAttendance(sessionId, decisions);
-      // If submit succeeds, try to end the session too (it may already be
-      // ended from a partial failure — 404 is fine).
-      try {
-        await widget.api.endSession(
-          sessionId,
-          endsAt: session['savedAt']?.toString(),
-        );
-      } on DioException catch (e) {
-        if (e.response?.statusCode != 404) rethrow;
-      }
-
-      await _discardSpecificPendingAttendance(sessionId);
+      await _pendingSyncController.runManualUpload(session);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -799,17 +860,6 @@ class _TeacherPageState extends State<TeacherPage>
     } finally {
       if (mounted) setState(() => _loading = false);
     }
-  }
-
-  String _formatPendingDateTime(String? raw) {
-    if (raw == null || raw.isEmpty) return 'Date & Time: Unknown';
-    if (raw.contains('T')) {
-      final parts = raw.split('T');
-      final date = parts[0];
-      final time = parts[1].split('.').first;
-      return 'Date: $date  •  Time: $time';
-    }
-    return 'Date/Time: $raw';
   }
 
   // ---------------------------------------------------------------------------
@@ -885,6 +935,7 @@ class _TeacherPageState extends State<TeacherPage>
       // 1. Start the session locally immediately without waiting for server network response
       final tempSessionId = 'offline-${DateTime.now().millisecondsSinceEpoch}';
       _sessionId = tempSessionId;
+      _pendingSyncController.reconcile(); // Pause background pending uploads during live class
       _serverSessionCreated = false;
       _activeAssignmentId = assignmentId;
       _activeDivisionId = divisionId;
@@ -1355,8 +1406,7 @@ class _TeacherPageState extends State<TeacherPage>
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                'Session ended offline. Attendance saved locally. '
-                'Tap "Upload" when online.',
+                'Session ended offline. Saved locally — will auto-upload when online.',
               ),
               duration: Duration(seconds: 5),
               backgroundColor: Colors.orange,
@@ -1381,8 +1431,7 @@ class _TeacherPageState extends State<TeacherPage>
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text(
-                  'Network error — attendance saved locally. '
-                  'Tap "Upload" to retry when online.',
+                  'Network error — saved locally. Will auto-upload when online.',
                 ),
                 duration: Duration(seconds: 5),
                 backgroundColor: Colors.orange,
@@ -1463,6 +1512,11 @@ class _TeacherPageState extends State<TeacherPage>
           _verifiedStudents.clear();
           _studentNames = {};
         });
+        // Session has ended: start pending upload retry timer iff offline
+        // records are waiting.
+        _pendingSyncController.reconcile();
+      } else {
+        _sessionId = null;
       }
     }
   }
@@ -1505,6 +1559,7 @@ class _TeacherPageState extends State<TeacherPage>
           _activeSubjectChunkIndex = 0;
         }
       });
+      _pendingSyncController.reconcile();
 
       // Automatically start BLE advertising and scanning when session is recovered
       if (!_isAdvertising && !activeFinalization) {
@@ -1576,6 +1631,9 @@ class _TeacherPageState extends State<TeacherPage>
   }
 
   Future<void> _logout() async {
+    _pendingSyncController.dispose();
+    _refreshTimer?.cancel();
+    _sessionActiveTimer?.cancel();
     _serverSyncTimer?.cancel();
     _teacherAdvertiseTimer?.cancel();
     _scanCycleTimer?.cancel();
@@ -1615,6 +1673,7 @@ class _TeacherPageState extends State<TeacherPage>
                 MaterialPageRoute(
                   builder: (_) => OfflineAttendanceListPage(
                     sessions: _pendingAttendances,
+                    sessionsListenable: _pendingAttendancesNotifier,
                     onUpload: _uploadSpecificPendingAttendance,
                     onDiscard: _discardSpecificPendingAttendance,
                   ),
@@ -1643,10 +1702,7 @@ class _TeacherPageState extends State<TeacherPage>
             tooltip: 'Offline / Pending Attendance',
           ),
           IconButton(
-            onPressed: () {
-              _loadTodaySchedule();
-              if (_sessionId == null) _loadActiveSession();
-            },
+            onPressed: _refreshDashboard,
             icon: const Icon(Icons.refresh_rounded),
             tooltip: 'Refresh',
           ),
@@ -1661,136 +1717,6 @@ class _TeacherPageState extends State<TeacherPage>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // ── Pending (offline) attendance banner ──
-            if (_pendingAttendance != null)
-              Card(
-                margin: const EdgeInsets.only(bottom: 12),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  side: BorderSide(color: Colors.orange.shade300),
-                ),
-                elevation: 0,
-                color: Colors.white,
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.cloud_off_rounded,
-                              color: Colors.orange.shade800, size: 20),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              '${_pendingAttendance!['subject']} (${_pendingAttendance!['sessionId']})',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 14,
-                              ),
-                            ),
-                          ),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.orange.shade100,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              'Offline',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: Colors.orange.shade900,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        _formatPendingDateTime(
-                            _pendingAttendance!['savedAt']?.toString()),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.grey.shade700,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: Colors.orange.shade50,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: Colors.orange.shade200),
-                        ),
-                        child: Text(
-                          'You can upload this attendance. Previously it was not stored on the server, but now that your phone is connected to the server, you can send it.',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.orange.shade900,
-                            height: 1.3,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        OfflineAttendanceDetailsPage(
-                                      session: _pendingAttendance!,
-                                      onUpload:
-                                          _uploadSpecificPendingAttendance,
-                                    ),
-                                  ),
-                                );
-                              },
-                              icon: const Icon(Icons.visibility_outlined,
-                                  size: 16),
-                              label: const Text('Show'),
-                              style: OutlinedButton.styleFrom(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 10),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: FilledButton.icon(
-                              onPressed: _loading
-                                  ? null
-                                  : () => _uploadSpecificPendingAttendance(
-                                      _pendingAttendance!),
-                              icon: const Icon(Icons.cloud_upload_outlined,
-                                  size: 16),
-                              label: const Text('Upload'),
-                              style: FilledButton.styleFrom(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 10),
-                                backgroundColor: Colors.orange.shade800,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
             if (_sessionId == null) ...[
               // ── Class picker ──
               Text(
@@ -4120,4 +4046,121 @@ Map<String, dynamic>? extractStudentBeaconPayload(DiscoveredDevice device) {
     };
   } catch (_) {}
   return null;
+}
+
+/// Coordinates automatic upload of cached offline attendance sessions strictly
+/// when a session is not active (`isSessionActive()` is false) and pending
+/// items exist (`getPendingSessions().isNotEmpty`).
+class OfflinePendingSyncController {
+  OfflinePendingSyncController({
+    required this.isSessionActive,
+    required this.getPendingSessions,
+    required this.uploadSession,
+    this.retryInterval = const Duration(seconds: 12),
+    this.onAutoUploadSuccess,
+    this.shouldAbortBatchOnError,
+  });
+
+  final bool Function() isSessionActive;
+  final List<Map<String, dynamic>> Function() getPendingSessions;
+  final Future<void> Function(Map<String, dynamic> session) uploadSession;
+  final Duration retryInterval;
+  final void Function(int uploadedCount)? onAutoUploadSuccess;
+  final bool Function(Object error)? shouldAbortBatchOnError;
+
+  Timer? _timer;
+  bool _batchRunning = false;
+  bool _disposed = false;
+  final Map<String, Future<void>> _inFlightUploads = {};
+
+  bool get isTimerActive => _timer != null;
+  bool get isSyncRunning => _batchRunning;
+
+  /// Ensures the periodic retry timer is active if and only if no live class
+  /// is running and at least one pending attendance session is queued.
+  void reconcile({bool tryImmediately = false}) {
+    if (_disposed || isSessionActive() || getPendingSessions().isEmpty) {
+      _timer?.cancel();
+      _timer = null;
+      return;
+    }
+    _timer ??= Timer.periodic(retryInterval, (_) {
+      syncNow();
+    });
+    if (tryImmediately) {
+      syncNow();
+    }
+  }
+
+  /// Shares in-flight tracking with background sync so a manual tap never
+  /// duplicates an upload that auto-sync already started for the same session.
+  Future<void> runManualUpload(Map<String, dynamic> session) {
+    final sessionId = (session['sessionId'] ?? '').toString();
+    final existing = _inFlightUploads[sessionId];
+    if (existing != null) return existing;
+
+    final future = uploadSession(session).whenComplete(() {
+      _inFlightUploads.remove(sessionId);
+      final updatedId = (session['sessionId'] ?? '').toString();
+      _inFlightUploads.remove(updatedId);
+      reconcile();
+    });
+    if (sessionId.isNotEmpty) {
+      _inFlightUploads[sessionId] = future;
+    }
+    return future;
+  }
+
+  Future<int> syncNow() async {
+    if (_disposed ||
+        _batchRunning ||
+        isSessionActive() ||
+        getPendingSessions().isEmpty) {
+      reconcile();
+      return 0;
+    }
+    _batchRunning = true;
+    var uploadedCount = 0;
+    try {
+      // Sync oldest pending records first to preserve lecture chronology.
+      final snapshot = List<Map<String, dynamic>>.from(
+        getPendingSessions().reversed,
+      );
+      for (final raw in snapshot) {
+        if (_disposed || isSessionActive()) break;
+        final session = Map<String, dynamic>.from(raw);
+        final sessionId = (session['sessionId'] ?? '').toString();
+        if (sessionId.isEmpty || _inFlightUploads.containsKey(sessionId)) {
+          continue;
+        }
+
+        final future = uploadSession(session);
+        _inFlightUploads[sessionId] = future;
+        try {
+          await future;
+          uploadedCount++;
+        } catch (error) {
+          final abort = shouldAbortBatchOnError?.call(error) ?? true;
+          if (abort) break;
+        } finally {
+          _inFlightUploads.remove(sessionId);
+          final updatedId = (session['sessionId'] ?? '').toString();
+          _inFlightUploads.remove(updatedId);
+        }
+      }
+    } finally {
+      _batchRunning = false;
+      reconcile();
+    }
+    if (uploadedCount > 0 && !_disposed) {
+      onAutoUploadSuccess?.call(uploadedCount);
+    }
+    return uploadedCount;
+  }
+
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    _timer = null;
+  }
 }

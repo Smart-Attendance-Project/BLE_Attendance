@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 
@@ -103,7 +104,6 @@ class _OfflineAttendanceDetailsPageState
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final subject = widget.session['subject'] ?? 'Lecture';
-    final sessionId = widget.session['sessionId'] ?? '';
     final savedAt = widget.session['savedAt']?.toString();
 
     final filtered = _filteredStudents;
@@ -134,15 +134,15 @@ class _OfflineAttendanceDetailsPageState
                       padding: const EdgeInsets.symmetric(
                           horizontal: 8, vertical: 4),
                       decoration: BoxDecoration(
-                        color: cs.primaryContainer,
+                        color: Colors.orange.shade50,
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
-                        'Session: $sessionId',
+                        'Offline Record',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: cs.onPrimaryContainer,
+                          color: Colors.orange.shade900,
                         ),
                       ),
                     ),
@@ -440,16 +440,18 @@ class _OfflineAttendanceDetailsPageState
   }
 }
 
-/// Page displaying all pending offline attendances with the dedicated message,
-/// Show and Upload buttons.
+/// Page displaying all pending offline attendances with Show, Upload, and
+/// Discard actions.
 class OfflineAttendanceListPage extends StatefulWidget {
   final List<Map<String, dynamic>> sessions;
+  final ValueListenable<List<Map<String, dynamic>>>? sessionsListenable;
   final Future<void> Function(Map<String, dynamic> session) onUpload;
   final Future<void> Function(String sessionId) onDiscard;
 
   const OfflineAttendanceListPage({
     super.key,
     required this.sessions,
+    this.sessionsListenable,
     required this.onUpload,
     required this.onDiscard,
   });
@@ -463,22 +465,40 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
   late List<Map<String, dynamic>> _sessions;
   final Set<String> _uploadingIds = {};
 
+  List<Map<String, dynamic>> _copyList(List<Map<String, dynamic>> source) =>
+      source.map((e) => Map<String, dynamic>.from(e)).toList();
+
+  void _onSessionsChanged() {
+    if (!mounted || widget.sessionsListenable == null) return;
+    setState(() {
+      _sessions = _copyList(widget.sessionsListenable!.value);
+    });
+  }
+
   @override
   void initState() {
     super.initState();
-    _sessions = widget.sessions
-        .map((e) => Map<String, dynamic>.from(e))
-        .toList();
+    _sessions = _copyList(widget.sessionsListenable?.value ?? widget.sessions);
+    widget.sessionsListenable?.addListener(_onSessionsChanged);
   }
 
   @override
   void didUpdateWidget(covariant OfflineAttendanceListPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.sessions != oldWidget.sessions) {
-      _sessions = widget.sessions
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
+    if (oldWidget.sessionsListenable != widget.sessionsListenable) {
+      oldWidget.sessionsListenable?.removeListener(_onSessionsChanged);
+      widget.sessionsListenable?.addListener(_onSessionsChanged);
+      _sessions = _copyList(widget.sessionsListenable?.value ?? widget.sessions);
+    } else if (widget.sessionsListenable == null &&
+        widget.sessions != oldWidget.sessions) {
+      _sessions = _copyList(widget.sessions);
     }
+  }
+
+  @override
+  void dispose() {
+    widget.sessionsListenable?.removeListener(_onSessionsChanged);
+    super.dispose();
   }
 
   Future<void> _handleUpload(Map<String, dynamic> session) async {
@@ -487,18 +507,24 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
     setState(() => _uploadingIds.add(sessionId));
     try {
       await widget.onUpload(session);
+      final updatedId = (session['sessionId'] ?? '').toString();
       if (mounted) {
         setState(() {
-          _sessions.removeWhere(
-            (s) => (s['sessionId'] ?? '').toString() == sessionId,
-          );
+          _sessions.removeWhere((s) {
+            final id = (s['sessionId'] ?? '').toString();
+            return id == sessionId || id == updatedId;
+          });
         });
       }
     } catch (_) {
       // Failure feedback is surfaced by the caller's SnackBar.
     } finally {
+      final updatedId = (session['sessionId'] ?? '').toString();
       if (mounted) {
-        setState(() => _uploadingIds.remove(sessionId));
+        setState(() {
+          _uploadingIds.remove(sessionId);
+          _uploadingIds.remove(updatedId);
+        });
       }
     }
   }
@@ -609,7 +635,7 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    'Session: $sessionId ($count students)',
+                                    '$count student${count == 1 ? '' : 's'}',
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: Colors.grey.shade600,
@@ -639,38 +665,6 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                             ),
                           ),
                         ),
-                        const SizedBox(height: 10),
-
-                        // Dedicated Message
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Colors.orange.shade50,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.orange.shade200),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Icon(
-                                Icons.info_outline_rounded,
-                                size: 18,
-                                color: Colors.orange.shade900,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'You can upload this attendance. Previously it was not stored on the server, but now that your phone is connected to the server, you can send it.',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Colors.orange.shade900,
-                                    height: 1.35,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                         const SizedBox(height: 14),
 
                         // Two main options/buttons: Show and Upload
@@ -693,13 +687,17 @@ class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
                                           ),
                                         );
                                         if (uploaded == true && mounted) {
+                                          final updatedId =
+                                              (session['sessionId'] ?? '')
+                                                  .toString();
                                           setState(() {
-                                            _sessions.removeWhere(
-                                              (s) =>
+                                            _sessions.removeWhere((s) {
+                                              final id =
                                                   (s['sessionId'] ?? '')
-                                                      .toString() ==
-                                                  sessionId,
-                                            );
+                                                      .toString();
+                                              return id == sessionId ||
+                                                  id == updatedId;
+                                            });
                                           });
                                         }
                                       },
