@@ -1,7 +1,22 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 
 enum AttendanceFilter { all, present, absent }
+
+/// Returns [rawName] trimmed when it represents a real student name, or `null`
+/// when empty, equal to [studentId], or a synthetic `"Student <id>"` placeholder.
+String? sanitizeStudentName(String studentId, String? rawName) {
+  final trimmed = rawName?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final normalizedId = studentId.trim().toLowerCase();
+  final normalizedName = trimmed.toLowerCase();
+  if (normalizedName == normalizedId ||
+      normalizedName == 'student $normalizedId') {
+    return null;
+  }
+  return trimmed;
+}
 
 /// Page displaying detailed student records for an offline session with
 /// filtering (All, Present, Absent).
@@ -89,7 +104,6 @@ class _OfflineAttendanceDetailsPageState
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final subject = widget.session['subject'] ?? 'Lecture';
-    final sessionId = widget.session['sessionId'] ?? '';
     final savedAt = widget.session['savedAt']?.toString();
 
     final filtered = _filteredStudents;
@@ -120,15 +134,15 @@ class _OfflineAttendanceDetailsPageState
                       padding: const EdgeInsets.symmetric(
                           horizontal: 8, vertical: 4),
                       decoration: BoxDecoration(
-                        color: cs.primaryContainer,
+                        color: Colors.orange.shade50,
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
-                        'Session: $sessionId',
+                        'Offline Record',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: cs.onPrimaryContainer,
+                          color: Colors.orange.shade900,
                         ),
                       ),
                     ),
@@ -226,7 +240,10 @@ class _OfflineAttendanceDetailsPageState
                       final s = filtered[index];
                       final studentId =
                           (s['student_id'] ?? s['id'] ?? '').toString();
-                      final studentName = s['student_name']?.toString();
+                      final studentName = sanitizeStudentName(
+                        studentId,
+                        s['student_name']?.toString(),
+                      );
                       final isPresent = s['is_present'] == true;
                       final hits = s['hits'] ?? 0;
                       final total = s['total'] ?? 0;
@@ -275,9 +292,7 @@ class _OfflineAttendanceDetailsPageState
                                         fontSize: 14,
                                       ),
                                     ),
-                                    if (studentName != null &&
-                                        studentName.isNotEmpty &&
-                                        studentName != studentId)
+                                    if (studentName != null)
                                       Text(
                                         studentName,
                                         style: TextStyle(
@@ -425,19 +440,94 @@ class _OfflineAttendanceDetailsPageState
   }
 }
 
-/// Page displaying all pending offline attendances with the dedicated message,
-/// Show and Upload buttons.
-class OfflineAttendanceListPage extends StatelessWidget {
+/// Page displaying all pending offline attendances with Show, Upload, and
+/// Discard actions.
+class OfflineAttendanceListPage extends StatefulWidget {
   final List<Map<String, dynamic>> sessions;
+  final ValueListenable<List<Map<String, dynamic>>>? sessionsListenable;
   final Future<void> Function(Map<String, dynamic> session) onUpload;
   final Future<void> Function(String sessionId) onDiscard;
 
   const OfflineAttendanceListPage({
     super.key,
     required this.sessions,
+    this.sessionsListenable,
     required this.onUpload,
     required this.onDiscard,
   });
+
+  @override
+  State<OfflineAttendanceListPage> createState() =>
+      _OfflineAttendanceListPageState();
+}
+
+class _OfflineAttendanceListPageState extends State<OfflineAttendanceListPage> {
+  late List<Map<String, dynamic>> _sessions;
+  final Set<String> _uploadingIds = {};
+
+  List<Map<String, dynamic>> _copyList(List<Map<String, dynamic>> source) =>
+      source.map((e) => Map<String, dynamic>.from(e)).toList();
+
+  void _onSessionsChanged() {
+    if (!mounted || widget.sessionsListenable == null) return;
+    setState(() {
+      _sessions = _copyList(widget.sessionsListenable!.value);
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _sessions = _copyList(widget.sessionsListenable?.value ?? widget.sessions);
+    widget.sessionsListenable?.addListener(_onSessionsChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant OfflineAttendanceListPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sessionsListenable != widget.sessionsListenable) {
+      oldWidget.sessionsListenable?.removeListener(_onSessionsChanged);
+      widget.sessionsListenable?.addListener(_onSessionsChanged);
+      _sessions = _copyList(widget.sessionsListenable?.value ?? widget.sessions);
+    } else if (widget.sessionsListenable == null &&
+        widget.sessions != oldWidget.sessions) {
+      _sessions = _copyList(widget.sessions);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.sessionsListenable?.removeListener(_onSessionsChanged);
+    super.dispose();
+  }
+
+  Future<void> _handleUpload(Map<String, dynamic> session) async {
+    final sessionId = (session['sessionId'] ?? '').toString();
+    if (_uploadingIds.contains(sessionId)) return;
+    setState(() => _uploadingIds.add(sessionId));
+    try {
+      await widget.onUpload(session);
+      final updatedId = (session['sessionId'] ?? '').toString();
+      if (mounted) {
+        setState(() {
+          _sessions.removeWhere((s) {
+            final id = (s['sessionId'] ?? '').toString();
+            return id == sessionId || id == updatedId;
+          });
+        });
+      }
+    } catch (_) {
+      // Failure feedback is surfaced by the caller's SnackBar.
+    } finally {
+      final updatedId = (session['sessionId'] ?? '').toString();
+      if (mounted) {
+        setState(() {
+          _uploadingIds.remove(sessionId);
+          _uploadingIds.remove(updatedId);
+        });
+      }
+    }
+  }
 
   String _formatDateTime(String? raw) {
     if (raw == null || raw.isEmpty) return 'Date & Time: Unknown';
@@ -465,7 +555,7 @@ class OfflineAttendanceListPage extends StatelessWidget {
         foregroundColor: Colors.white,
         elevation: 0,
       ),
-      body: sessions.isEmpty
+      body: _sessions.isEmpty
           ? Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -493,14 +583,15 @@ class OfflineAttendanceListPage extends StatelessWidget {
             )
           : ListView.builder(
               padding: const EdgeInsets.all(16),
-              itemCount: sessions.length,
+              itemCount: _sessions.length,
               itemBuilder: (context, index) {
-                final session = sessions[index];
+                final session = _sessions[index];
                 final subject = session['subject'] ?? 'Lecture';
-                final sessionId = session['sessionId'] ?? '';
+                final sessionId = (session['sessionId'] ?? '').toString();
                 final savedAt = session['savedAt']?.toString();
                 final rawDecisions = session['decisions'];
                 final count = (rawDecisions is List) ? rawDecisions.length : 0;
+                final isUploading = _uploadingIds.contains(sessionId);
 
                 return Card(
                   margin: const EdgeInsets.only(bottom: 16),
@@ -544,7 +635,7 @@ class OfflineAttendanceListPage extends StatelessWidget {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    'Session: $sessionId ($count students)',
+                                    '$count student${count == 1 ? '' : 's'}',
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: Colors.grey.shade600,
@@ -574,38 +665,6 @@ class OfflineAttendanceListPage extends StatelessWidget {
                             ),
                           ),
                         ),
-                        const SizedBox(height: 10),
-
-                        // Dedicated Message
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Colors.orange.shade50,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.orange.shade200),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Icon(
-                                Icons.info_outline_rounded,
-                                size: 18,
-                                color: Colors.orange.shade900,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'You can upload this attendance. Previously it was not stored on the server, but now that your phone is connected to the server, you can send it.',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Colors.orange.shade900,
-                                    height: 1.35,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                         const SizedBox(height: 14),
 
                         // Two main options/buttons: Show and Upload
@@ -613,18 +672,35 @@ class OfflineAttendanceListPage extends StatelessWidget {
                           children: [
                             Expanded(
                               child: OutlinedButton.icon(
-                                onPressed: () {
-                                  Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) =>
-                                          OfflineAttendanceDetailsPage(
-                                        session: session,
-                                        onUpload: onUpload,
-                                      ),
-                                    ),
-                                  );
-                                },
+                                onPressed: isUploading
+                                    ? null
+                                    : () async {
+                                        final uploaded =
+                                            await Navigator.push<bool>(
+                                          context,
+                                          MaterialPageRoute(
+                                            builder: (_) =>
+                                                OfflineAttendanceDetailsPage(
+                                              session: session,
+                                              onUpload: widget.onUpload,
+                                            ),
+                                          ),
+                                        );
+                                        if (uploaded == true && mounted) {
+                                          final updatedId =
+                                              (session['sessionId'] ?? '')
+                                                  .toString();
+                                          setState(() {
+                                            _sessions.removeWhere((s) {
+                                              final id =
+                                                  (s['sessionId'] ?? '')
+                                                      .toString();
+                                              return id == sessionId ||
+                                                  id == updatedId;
+                                            });
+                                          });
+                                        }
+                                      },
                                 icon: const Icon(Icons.visibility_outlined,
                                     size: 18),
                                 label: const Text('Show'),
@@ -640,12 +716,22 @@ class OfflineAttendanceListPage extends StatelessWidget {
                             const SizedBox(width: 10),
                             Expanded(
                               child: FilledButton.icon(
-                                onPressed: () async {
-                                  await onUpload(session);
-                                },
-                                icon: const Icon(Icons.cloud_upload_outlined,
-                                    size: 18),
-                                label: const Text('Upload'),
+                                onPressed: isUploading
+                                    ? null
+                                    : () => _handleUpload(session),
+                                icon: isUploading
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: Colors.white,
+                                        ),
+                                      )
+                                    : const Icon(Icons.cloud_upload_outlined,
+                                        size: 18),
+                                label: Text(
+                                    isUploading ? 'Uploading...' : 'Upload'),
                                 style: FilledButton.styleFrom(
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 12),
@@ -661,34 +747,47 @@ class OfflineAttendanceListPage extends StatelessWidget {
                               icon: Icon(Icons.delete_outline_rounded,
                                   color: Colors.red.shade400, size: 20),
                               tooltip: 'Discard',
-                              onPressed: () async {
-                                final confirm = await showDialog<bool>(
-                                  context: context,
-                                  builder: (ctx) => AlertDialog(
-                                    title: const Text('Discard offline attendance?'),
-                                    content: const Text(
-                                      'This session record will be permanently deleted from this device.',
-                                    ),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () =>
-                                            Navigator.pop(ctx, false),
-                                        child: const Text('Cancel'),
-                                      ),
-                                      FilledButton(
-                                        style: FilledButton.styleFrom(
-                                            backgroundColor: Colors.red),
-                                        onPressed: () =>
-                                            Navigator.pop(ctx, true),
-                                        child: const Text('Discard'),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                                if (confirm == true) {
-                                  await onDiscard(sessionId);
-                                }
-                              },
+                              onPressed: isUploading
+                                  ? null
+                                  : () async {
+                                      final confirm = await showDialog<bool>(
+                                        context: context,
+                                        builder: (ctx) => AlertDialog(
+                                          title: const Text(
+                                              'Discard offline attendance?'),
+                                          content: const Text(
+                                            'This session record will be permanently deleted from this device.',
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(ctx, false),
+                                              child: const Text('Cancel'),
+                                            ),
+                                            FilledButton(
+                                              style: FilledButton.styleFrom(
+                                                  backgroundColor: Colors.red),
+                                              onPressed: () =>
+                                                  Navigator.pop(ctx, true),
+                                              child: const Text('Discard'),
+                                            ),
+                                          ],
+                                        ),
+                                      );
+                                      if (confirm == true) {
+                                        await widget.onDiscard(sessionId);
+                                        if (mounted) {
+                                          setState(() {
+                                            _sessions.removeWhere(
+                                              (s) =>
+                                                  (s['sessionId'] ?? '')
+                                                      .toString() ==
+                                                  sessionId,
+                                            );
+                                          });
+                                        }
+                                      }
+                                    },
                             ),
                           ],
                         ),

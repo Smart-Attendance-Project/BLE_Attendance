@@ -11,6 +11,14 @@ def _now_ist() -> datetime:
     return datetime.now(tz=IST)
 
 
+def _to_naive_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def _is_set(val) -> bool:
     return val is not None and not hasattr(val, "default")
 
@@ -333,8 +341,10 @@ def start_session(payload: SessionCreateRequest, db: Session = Depends(get_db),
             db.commit()
         else:
             raise HTTPException(status_code=409, detail="A session is already active")
+    starts_at = _to_naive_utc(payload.starts_at) or datetime.utcnow()
     session = LectureSession(subject=payload.subject, teacher_user_id=teacher.id,
-                             token=secrets.token_hex(8), assignment_id=payload.assignment_id)
+                             token=secrets.token_hex(8), assignment_id=payload.assignment_id,
+                             starts_at=starts_at)
     db.add(session)
     db.commit()
     db.refresh(session)
@@ -342,12 +352,13 @@ def start_session(payload: SessionCreateRequest, db: Session = Depends(get_db),
 
 
 @app.post("/sessions/{session_id}/end", response_model=SessionOut)
-def end_session(session_id: str, db: Session = Depends(get_db),
+def end_session(session_id: str, ends_at: datetime | None = None,
+                db: Session = Depends(get_db),
                 teacher: User = Depends(require_role(UserRole.teacher))):
     session = _get_own_session(db, session_id, teacher.id)
     session.is_active = False
     session.finalization_open = False
-    session.ends_at = datetime.utcnow()
+    session.ends_at = _to_naive_utc(ends_at) or datetime.utcnow()
     db.commit()
     db.refresh(session)
     return _session_out(session)
@@ -1122,6 +1133,8 @@ def batch_submit_attendance(
             existing_att[user.id] = att
 
         is_pres = bool(item.get("is_present", False))
+        if "verified" in item:
+            att.biometric_verified = bool(item.get("verified"))
         att.is_present = is_pres
         att.presence_ratio = 1.0 if is_pres else 0.0
         att.overridden_by_teacher = True
@@ -1156,9 +1169,32 @@ def teacher_today_slots_mobile(db: Session = Depends(get_db),
             )
         ).order_by(ScheduleSlot.time_start)
     ).scalars().all()
+    div_ids = {slot.assignment.division_id for slot in slots if slot.assignment}
+    div_students: dict[int, list[tuple[str, str, int | None]]] = {}
+    if div_ids:
+        ds_rows = db.execute(
+            select(
+                DivisionStudent.division_id,
+                DivisionStudent.batch_id,
+                User.student_id,
+                User.full_name,
+            )
+            .join(User, DivisionStudent.student_user_id == User.id)
+            .where(DivisionStudent.division_id.in_(div_ids))
+            .order_by(User.student_id)
+        ).all()
+        for div_id, batch_id, sid, fname in ds_rows:
+            if sid:
+                div_students.setdefault(div_id, []).append((sid, fname, batch_id))
+
     result = []
     for slot in slots:
         a = slot.assignment
+        roster = [
+            {"student_id": sid, "student_name": fname}
+            for sid, fname, b_id in div_students.get(a.division_id, [])
+            if a.batch_id is None or b_id == a.batch_id
+        ]
         result.append({
             "slot_id": slot.id,
             "assignment_id": slot.assignment_id,
@@ -1174,6 +1210,7 @@ def teacher_today_slots_mobile(db: Session = Depends(get_db),
             "subject_type": a.subject.subject_type if a.subject else "lecture",
             "start_student_id": a.division.start_student_id if a.division else None,
             "end_student_id": a.division.end_student_id if a.division else None,
+            "roster": roster,
         })
     return result
 
