@@ -105,3 +105,7 @@ python -m scripts.report_api_abuse --minutes 15 --login-threshold 10 --detection
 Schedule it every 15 minutes. Non-empty login or detection groups should be investigated. The JSON output lists up to 100 groups of each type. Login groups use keyed account fingerprints, and detection groups use internal student/session IDs. Keep output restricted to operators. The optional pruning flag removes expired quota counters only.
 
 Run the tests from `backend` after installing `requirements-dev.txt`. Set `TEST_API_ABUSE_POSTGRES_URL` to an isolated test PostgreSQL connection string to exercise the concurrent quota checks and PostgreSQL audit trigger. The tests create and delete temporary schemas.
+
+## Teacher-reviewed attendance
+
+Student self-finalization (`/attendance/finalize`) records biometric and BLE observations only and does not mark a student present on its own. Final attendance status requires teacher confirmation via the mobile batch/offline sync endpoints (`POST /teacher/sessions/{session_id}/attendance/batch-submit`, `POST /teacher/sessions/offline-sync`) or manual review/override in the web Sessions view. Attendance recorded in earlier closed or locked sessions is preserved.

@@ -53,7 +53,7 @@ from app.schemas import (
     SemesterIn, SemesterOut, SessionAttendanceSummary, SessionCreateRequest,
     SessionOut, SubjectIn, SubjectOut, TokenResponse, UserOut,
 )
-from app.services import compute_presence_ratio, upsert_attendance
+from app.services import record_student_observation
 
 app = FastAPI(title="BLE Attendance API")
 app.add_middleware(SecurityRequestMiddleware)
@@ -95,6 +95,19 @@ def _run_migrations(engine):
                 conn.execute(text("ALTER TABLE sessions ADD COLUMN assignment_id INTEGER REFERENCES teacher_assignments(id)"))
             if "attendance_locked" not in cols:
                 conn.execute(text("ALTER TABLE sessions ADD COLUMN attendance_locked BOOLEAN DEFAULT FALSE"))
+            if "attendance_review_required" not in cols:
+                conn.execute(text(
+                    "ALTER TABLE sessions ADD COLUMN attendance_review_required BOOLEAN NOT NULL DEFAULT FALSE"
+                ))
+                conn.execute(text(
+                    "UPDATE sessions SET attendance_review_required = TRUE "
+                    "WHERE is_active AND NOT COALESCE(attendance_locked, FALSE)"
+                ))
+                conn.execute(text(
+                    "UPDATE attendance SET is_present = FALSE, overridden_by_teacher = FALSE, override_reason = NULL "
+                    "WHERE session_id IN (SELECT id FROM sessions WHERE attendance_review_required) "
+                    "AND NOT COALESCE(overridden_by_teacher, FALSE)"
+                ))
         if "users" in tables:
             cols = {c["name"] for c in inspector.get_columns("users")}
             if "admin_id" not in cols:
@@ -380,7 +393,7 @@ def start_session(payload: SessionCreateRequest, db: Session = Depends(get_db),
     starts_at = _to_naive_utc(payload.starts_at) or datetime.utcnow()
     session = LectureSession(subject=payload.subject, teacher_user_id=teacher.id,
                              token=secrets.token_hex(8), assignment_id=payload.assignment_id,
-                             starts_at=starts_at)
+                             starts_at=starts_at, attendance_review_required=True)
     db.add(session)
     db.commit()
     db.refresh(session)
@@ -391,7 +404,7 @@ def start_session(payload: SessionCreateRequest, db: Session = Depends(get_db),
 def end_session(session_id: str, ends_at: datetime | None = None,
                 db: Session = Depends(get_db),
                 teacher: User = Depends(require_role(UserRole.teacher))):
-    session = _get_own_session(db, session_id, teacher.id)
+    session = _get_own_session(db, session_id, teacher.id, lock=True)
     session.is_active = False
     session.finalization_open = False
     session.ends_at = _to_naive_utc(ends_at) or datetime.utcnow()
@@ -435,7 +448,7 @@ def get_active_session(db: Session = Depends(get_db), current_user: User = Depen
 @app.post("/teacher/sessions/{session_id}/open-finalization", response_model=SessionOut)
 def open_finalization(session_id: str, db: Session = Depends(get_db),
                       teacher: User = Depends(require_role(UserRole.teacher))):
-    session = _get_own_session(db, session_id, teacher.id)
+    session = _get_own_session(db, session_id, teacher.id, lock=True)
     if not session.is_active:
         raise HTTPException(status_code=409, detail="Session already ended")
     session.finalization_open = True
@@ -506,13 +519,12 @@ def finalize_attendance(payload: AttendanceFinalizeIn, db: Session = Depends(get
         raise HTTPException(status_code=404, detail="Session not found")
     if not _student_is_in_session(db, student.id, session):
         raise HTTPException(status_code=403, detail="Student is not enrolled in this class")
-    if not session.finalization_open:
+    if session.attendance_locked or not session.finalization_open:
         raise HTTPException(status_code=409, detail="Finalization not open")
     audit_event(
         db, request, "attendance.finalize", target_id=student.id, actor=student, session_id=payload.session_id,
     )
-    att = upsert_attendance(db=db, session_id=payload.session_id,
-                            student_user_id=student.id, biometric_verified=payload.biometric_verified)
+    att = record_student_observation(db, session.id, student.id, payload.biometric_verified)
     return AttendanceOut(session_id=att.session_id, student_user_id=att.student_user_id,
                          presence_ratio=att.presence_ratio, is_present=att.is_present,
                          biometric_verified=att.biometric_verified)
@@ -563,6 +575,10 @@ def override_attendance(session_id: str, payload: AttendanceOverrideIn,
 def lock_attendance(session_id: str, db: Session = Depends(get_db),
                     teacher: User = Depends(require_role(UserRole.teacher)), request: Request = None):
     session = _get_own_session(db, session_id, teacher.id, lock=True)
+    if session.attendance_review_required and (
+        session.is_active or any(not row.overridden_by_teacher for row in _build_summary(db, session).records)
+    ):
+        raise HTTPException(status_code=409, detail="End the session and review all students before locking")
     audit_event(
         db, request, "attendance.lock", target_id=session_id, actor=teacher, session_id=session_id,
         details={"was_locked": bool(session.attendance_locked)},
@@ -705,12 +721,21 @@ def export_attendance_range(
     # Batch-fetch all attendance records for these sessions in 1 query
     session_ids = [s.id for s in sessions]
     att_map = {}
+    unreviewed_session_ids: set[str] = set()
     if session_ids:
         all_att = db.execute(
             select(Attendance).where(Attendance.session_id.in_(session_ids))
         ).scalars().all()
         for a in all_att:
             att_map[(a.session_id, a.student_user_id)] = a.is_present
+            if not a.overridden_by_teacher:
+                unreviewed_session_ids.add(a.session_id)
+
+    if any(
+        s.attendance_review_required and not s.attendance_locked and s.id in unreviewed_session_ids
+        for s in sessions
+    ):
+        raise HTTPException(status_code=409, detail="Review and lock attendance for every session in the export range")
 
     wb = Workbook()
     ws = wb.active
@@ -1147,12 +1172,14 @@ def _apply_batch_attendance_decisions(
     student_ids = [
         item["student_id"]
         for item in payload
-        if isinstance(item, dict) and item.get("student_id")
+        if isinstance(item, dict) and isinstance(item.get("student_id"), str) and item.get("student_id")
     ]
     if not student_ids:
         return 0
 
-    students = db.execute(select(User).where(User.student_id.in_(student_ids))).scalars().all()
+    students = db.execute(
+        select(User).where(User.student_id.in_(student_ids), User.role == UserRole.student)
+    ).scalars().all()
     user_map = {u.student_id: u for u in students}
 
     assignment = session.assignment or (
@@ -1180,10 +1207,10 @@ def _apply_batch_attendance_decisions(
         if not isinstance(item, dict):
             continue
         s_id = item.get("student_id")
-        user = user_map.get(s_id)
-        if not user:
+        if not isinstance(s_id, str):
             continue
-        if assignment and user.id not in enrolled_user_ids:
+        user = user_map.get(s_id)
+        if not user or (assignment and user.id not in enrolled_user_ids):
             continue
 
         att = existing_att.get(user.id)
@@ -1431,6 +1458,7 @@ def _session_out(s: LectureSession) -> SessionOut:
                       starts_at=s.starts_at, ends_at=s.ends_at, is_active=s.is_active,
                       finalization_open=s.finalization_open,
                       attendance_locked=s.attendance_locked or False,
+                      attendance_review_required=s.attendance_review_required,
                       start_student_id=start_student_id,
                       end_student_id=end_student_id,
                       division_id=division_id,
@@ -1506,6 +1534,7 @@ def _build_summary(db, session: LectureSession) -> SessionAttendanceSummary:
             session_id=session.id, subject=session.subject,
             starts_at=session.starts_at, ends_at=session.ends_at,
             total_students=0, present_students=0, records=[],
+            attendance_review_required=session.attendance_review_required,
         )
 
     # Pre-calculate 30-second elapsed windows once
@@ -1549,8 +1578,9 @@ def _build_summary(db, session: LectureSession) -> SessionAttendanceSummary:
             if overridden:
                 # Teacher manually set the status – respect it
                 ratio, is_present = att.presence_ratio, att.is_present
+            elif session.attendance_review_required:
+                ratio, is_present = max(ratio, att.presence_ratio or 0.0), False
             else:
-                # Both BLE proximity AND biometric are required
                 is_present = (ratio >= 0.75) and bio
 
         if is_present:
@@ -1565,4 +1595,5 @@ def _build_summary(db, session: LectureSession) -> SessionAttendanceSummary:
     return SessionAttendanceSummary(session_id=session.id, subject=session.subject,
                                     starts_at=session.starts_at, ends_at=session.ends_at,
                                     total_students=len(records), present_students=present,
-                                    records=records)
+                                    records=records,
+                                    attendance_review_required=session.attendance_review_required)
