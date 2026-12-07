@@ -23,7 +23,7 @@ def _to_naive_utc(dt: datetime | None) -> datetime | None:
 def _is_set(val) -> bool:
     return val is not None and not hasattr(val, "default")
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy import inspect, text, and_, desc, func, select
@@ -36,8 +36,10 @@ from app.abuse import (
 from app.auth import (
     authenticate_user, create_access_token, get_current_user,
     hash_password, require_role, require_admin, require_super_admin,
-    verify_password,
+    verify_password, browser_cookie_name, create_browser_session,
+    require_web_origin, revoke_browser_session,
 )
+from app.config import settings
 from app.database import Base, engine, get_db
 from app.models import (
     Attendance, Batch, Branch, Detection, Division, DivisionStudent,
@@ -60,11 +62,18 @@ app.add_middleware(SecurityRequestMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.allowed_web_origins,
+    allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+@app.middleware("http")
+async def prevent_browser_session_caching(request: Request, call_next):
+    response = await call_next(request)
+    if browser_cookie_name() in request.cookies or request.url.path.startswith("/auth/web/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 STUDENT_ID_PATTERN = re.compile(r"^(?:\d{2}[A-Z]{2,5}\d{3}|D\d{2}[A-Z]{2,5}\d{3})$")
 
@@ -162,16 +171,22 @@ def register_user(payload: RegisterRequest, db: Session = Depends(get_db)):
                    student_id=user.student_id, teacher_id=user.teacher_id)
 
 
-@app.post("/auth/login", response_model=TokenResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db), request: Request = None):
-    limit_login(db, request, payload.identifier)
-    user = authenticate_user(db, payload.identifier, payload.password)
-    target = login_target(payload.identifier)
+def _authenticate_with_audit(db: Session, request: Request | None, identifier: str, password: str) -> User:
+    """Rate-limit, authenticate, and audit a login attempt."""
+    limit_login(db, request, identifier)
+    user = authenticate_user(db, identifier, password)
+    target = login_target(identifier)
     if user is None:
         audit_event(db, request, "login", target_id=target, outcome="denied")
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid credentials")
     audit_event(db, request, "login", target_id=target, actor=user)
+    return user
+
+
+@app.post("/auth/login", response_model=TokenResponse)
+def login(payload: LoginRequest, db: Session = Depends(get_db), request: Request = None):
+    user = _authenticate_with_audit(db, request, payload.identifier, payload.password)
     token = create_access_token(subject=user.id)
     # For students, include their enrolled division IDs so the mobile app
     # can filter BLE beacons locally without further server calls.
@@ -193,6 +208,17 @@ def login(payload: LoginRequest, db: Session = Depends(get_db), request: Request
     )
     db.commit()
     return result
+
+
+@app.post("/auth/web/login", status_code=204, dependencies=[Depends(require_web_origin)])
+def browser_login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    user = _authenticate_with_audit(db, request, payload.identifier, payload.password)
+    create_browser_session(db, user, request, response)
+
+
+@app.post("/auth/web/logout", status_code=204, dependencies=[Depends(require_web_origin)])
+def browser_logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    revoke_browser_session(db, request, response)
 
 
 @app.get("/auth/me", response_model=UserOut)
