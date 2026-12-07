@@ -1,0 +1,367 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+
+import 'liveness_detector.dart';
+
+/// Resolves oval guide border color consistently across face registration and
+/// attendance verification screens.
+Color resolveLivenessOverlayColor(
+  LivenessStreamFeedback? feedback, {
+  bool success = false,
+  bool failed = false,
+  FlashColor? activeFlash,
+}) {
+  if (success) return const Color(0xFF16A34A);
+  if (failed) return Colors.red;
+  if (activeFlash != null) return activeFlash.screenColor;
+  if (feedback == null) return Colors.white54;
+
+  switch (feedback.status) {
+    case LivenessStreamStatus.passed:
+      return const Color(0xFF16A34A);
+    case LivenessStreamStatus.blinkInProgress:
+      return Colors.cyanAccent;
+    case LivenessStreamStatus.faceReady:
+      return Colors.lightBlueAccent;
+    case LivenessStreamStatus.tooFar:
+    case LivenessStreamStatus.tooClose:
+    case LivenessStreamStatus.lookStraight:
+    case LivenessStreamStatus.tiltHead:
+    case LivenessStreamStatus.offCenter:
+      return Colors.amber;
+    case LivenessStreamStatus.noFace:
+      return Colors.white54;
+    case LivenessStreamStatus.multipleFaces:
+    case LivenessStreamStatus.tooDark:
+    case LivenessStreamStatus.tooBright:
+      return Colors.redAccent;
+    case LivenessStreamStatus.initialising:
+      return Colors.white54;
+  }
+}
+
+/// Coordinates the 2-phase (~1.7s) randomized Red-Orange/Cyan screen-flash
+/// reflection sequence over an active [CameraController] image stream.
+class ScreenFlashCoordinator {
+  ScreenFlashCoordinator({
+    required this.onPhaseColorChanged,
+    required this.onCompleted,
+    this.warmupMs = 450,
+    this.minPhaseMs = 850,
+    this.maxPhaseMs = 1200,
+    this.targetSamplesPerPhase = 3,
+  });
+
+  final void Function(FlashColor? color, int phaseIndex, int totalPhases)
+      onPhaseColorChanged;
+  final void Function(ScreenFlashResult result) onCompleted;
+
+  final int warmupMs;
+  final int minPhaseMs;
+  final int maxPhaseMs;
+  final int targetSamplesPerPhase;
+
+  ScreenFlashAnalyzer? _analyzer;
+  Timer? _phaseTimer;
+  DateTime? _phaseStartedAt;
+  int _phaseIndex = 0;
+  bool _active = false;
+
+  bool get isActive => _active;
+  FlashColor? get currentColor =>
+      (_active && _analyzer != null && _phaseIndex < _analyzer!.sequence.length)
+          ? _analyzer!.sequence[_phaseIndex]
+          : null;
+
+  void start({ScreenFlashAnalyzer? customAnalyzer}) {
+    cancel();
+    _analyzer = customAnalyzer ?? ScreenFlashAnalyzer();
+    _phaseIndex = 0;
+    _active = true;
+    _beginPhase(0);
+  }
+
+  void cancel() {
+    _phaseTimer?.cancel();
+    _phaseTimer = null;
+    _active = false;
+    _phaseStartedAt = null;
+  }
+
+  void dispose() {
+    cancel();
+  }
+
+  void _beginPhase(int index) {
+    final analyzer = _analyzer;
+    if (!_active || analyzer == null || index >= analyzer.sequence.length) {
+      _finish();
+      return;
+    }
+    _phaseIndex = index;
+    _phaseStartedAt = DateTime.now();
+    onPhaseColorChanged(
+      analyzer.sequence[index],
+      index,
+      analyzer.sequence.length,
+    );
+
+    _phaseTimer?.cancel();
+    _phaseTimer = Timer(Duration(milliseconds: maxPhaseMs), () {
+      if (_active && _phaseIndex == index) {
+        _advancePhase();
+      }
+    });
+  }
+
+  void _advancePhase() {
+    final analyzer = _analyzer;
+    if (!_active || analyzer == null) return;
+    final nextIndex = _phaseIndex + 1;
+    if (nextIndex >= analyzer.sequence.length) {
+      _finish();
+    } else {
+      _beginPhase(nextIndex);
+    }
+  }
+
+  void _finish() {
+    if (!_active) return;
+    _phaseTimer?.cancel();
+    _phaseTimer = null;
+    _active = false;
+    _phaseStartedAt = null;
+    onPhaseColorChanged(null, 0, 2);
+    final result = (_analyzer ?? ScreenFlashAnalyzer()).evaluate();
+    onCompleted(result);
+  }
+
+  /// Processes one camera stream frame during an active flash phase.
+  void handleStreamFrame(
+    CameraImage image, {
+    required Rect lastFaceBbox,
+    required int sensorOrientation,
+  }) {
+    final analyzer = _analyzer;
+    final startedAt = _phaseStartedAt;
+    final color = currentColor;
+    if (!_active || analyzer == null || startedAt == null || color == null) {
+      return;
+    }
+
+    final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+    if (elapsedMs < warmupMs) return;
+
+    final sample = ScreenFlashAnalyzer.sampleSkinFromCameraImage(
+      image,
+      uprightBbox: lastFaceBbox,
+      sensorOrientation: sensorOrientation,
+    );
+    if (sample != null) {
+      analyzer.addSample(color, sample);
+    }
+
+    final count =
+        color == FlashColor.red ? analyzer.redCount : analyzer.blueCount;
+    if (elapsedMs >= minPhaseMs && count >= targetSamplesPerPhase) {
+      _advancePhase();
+    }
+  }
+}
+
+/// Enforces passive/neural anti-spoofing together with active Red-Orange/Cyan
+/// screen reflection so blinking videos or printed photos cannot bypass check.
+///
+/// Returns `null` when checks pass, or a user-facing failure reason with brief
+/// diagnostics.
+String? evaluateCombinedLiveness(
+  LivenessResult stillLiveness,
+  ScreenFlashResult? flashResult,
+) {
+  final uStr = stillLiveness.liveScore.toStringAsFixed(2);
+  final sfStr = stillLiveness.nnLiveScore != null
+      ? ', sf=${stillLiveness.nnLiveScore!.toStringAsFixed(2)}'
+      : '';
+
+  if (!stillLiveness.isLive) {
+    return 'Liveness check failed (${stillLiveness.spoofType}; u=$uStr$sfStr). '
+        'Hold a real live face steadily in the oval.';
+  }
+
+  if (flashResult == null || !flashResult.sufficientData) {
+    return 'Light reflection check incomplete — keep steady in the oval.';
+  }
+
+  final dfStr = flashResult.deltaRB.toStringAsFixed(1);
+
+  if (flashResult.oppositeShift) {
+    return 'Screen replay detected (df=$dfStr, u=$uStr$sfStr). Avoid screen playback.';
+  }
+
+  if (flashResult.brightAmbient) {
+    if (stillLiveness.uidaiAttempted && stillLiveness.liveScore < 0.95) {
+      return 'Unclear liveness in bright glare (u=$uStr). Move slightly into shade and retry.';
+    }
+    return null;
+  }
+
+  if (flashResult.passed) {
+    return null;
+  }
+
+  // In bright overhead indoor rooms or with dimmed phone brightness, screen
+  // reflection may sit near 0 noise floor (-0.4 .. +0.45). Allow pass only if
+  // BOTH neural anti-spoof models independently confirm live with high margin.
+  final dualNeuralStrong =
+      flashResult.deltaRB >= -0.4 &&
+      stillLiveness.uidaiAttempted &&
+      stillLiveness.liveScore >= 0.96 &&
+      (stillLiveness.nnLiveScore == null ||
+          (stillLiveness.nnLiveScore! >= 0.65 &&
+              stillLiveness.spoofReplayScore < 0.25));
+
+  if (dualNeuralStrong) {
+    return null;
+  }
+
+  return 'No live light reflection detected (df=$dfStr, u=$uStr$sfStr). '
+      'Raise screen brightness slightly and retry.';
+}
+
+/// Top guidance banner used on both registration and verification screens.
+class LivenessGuidanceBanner extends StatelessWidget {
+  const LivenessGuidanceBanner({
+    super.key,
+    required this.activeFlash,
+    required this.title,
+    required this.subtitle,
+  });
+
+  final FlashColor? activeFlash;
+  final String title;
+  final String subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final borderColor = activeFlash != null
+        ? activeFlash!.screenColor
+        : Colors.lightBlueAccent.withAlpha(180);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.black.withAlpha(195),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor, width: 1.4),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            activeFlash != null
+                ? Icons.wb_incandescent_rounded
+                : Icons.verified_user_rounded,
+            color: activeFlash != null
+                ? activeFlash!.screenColor
+                : Colors.lightBlueAccent,
+            size: 20,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  activeFlash != null ? 'Checking Live Light Reflection' : title,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                Text(
+                  activeFlash != null
+                      ? 'Keep face steady for a moment…'
+                      : subtitle,
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 10,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Draws the face alignment oval, progress arc, and optional bright outer
+/// illumination surround during active screen-flash verification.
+class FaceOvalOverlayPainter extends CustomPainter {
+  FaceOvalOverlayPainter({
+    required this.color,
+    this.progress = 0.0,
+    this.activeFlash,
+  });
+
+  final Color color;
+  final double progress;
+  final FlashColor? activeFlash;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final ovalRect = Rect.fromCenter(
+      center: Offset(size.width / 2, size.height * 0.42),
+      width: size.width * 0.65,
+      height: size.height * 0.52,
+    );
+
+    final bgPaint = Paint()
+      ..color = activeFlash != null
+          ? activeFlash!.screenColor.withAlpha(242)
+          : Colors.black.withAlpha(130);
+    final ovalPath = Path()..addOval(ovalRect);
+    final bgPath = Path()
+      ..addRect(rect)
+      ..addPath(ovalPath, Offset.zero);
+    bgPath.fillType = PathFillType.evenOdd;
+    canvas.drawPath(bgPath, bgPaint);
+
+    // Subtle colored wash over the oval interior boosts diffuse light cast
+    // while keeping the live preview clearly visible.
+    if (activeFlash != null) {
+      final washPaint = Paint()
+        ..color = activeFlash!.screenColor.withAlpha(48);
+      canvas.drawOval(ovalRect, washPaint);
+    }
+
+    final borderPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = activeFlash != null ? 5.0 : 3.5;
+    canvas.drawOval(ovalRect, borderPaint);
+
+    if (progress > 0.0 && progress < 1.0) {
+      final progressPaint = Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 4.5
+        ..strokeCap = StrokeCap.round;
+
+      final sweepAngle = 2 * pi * progress;
+      canvas.drawArc(ovalRect, -pi / 2, sweepAngle, false, progressPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant FaceOvalOverlayPainter old) =>
+      old.color != color ||
+      old.progress != progress ||
+      old.activeFlash != activeFlash;
+}

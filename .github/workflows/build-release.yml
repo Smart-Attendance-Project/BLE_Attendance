@@ -34,10 +34,27 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          flutter-version: '3.41.7'
           cache: true
 
-      # ── Decode release keystore ───────────────────────────────────
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('mobile/ble_attendance_mobile/android/**/*.gradle*', 'mobile/ble_attendance_mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/ble_attendance_mobile/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      # ── Keystore (release signing) ─────────────────────────────────────────
+      # Store your keystore as a base64 secret:
+      #   base64 -w 0 your-key.jks > /tmp/b64 && cat /tmp/b64
+      # Then add to repo secrets:
+      #   KEYSTORE_BASE64   – the base64 string
+      #   KEY_ALIAS         – key alias inside the keystore
+      #   KEY_PASSWORD      – key password
+      #   STORE_PASSWORD    – keystore password
       - name: Decode keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -69,8 +86,15 @@ jobs:
       - name: Build release APKs (split per ABI)
         working-directory: mobile/ble_attendance_mobile
         run: |
-          flutter build apk --release --split-per-abi \
-            --target-platform android-arm64,android-arm
+          for attempt in 1 2; do
+            flutter build apk --release --split-per-abi \
+              --target-platform android-arm64,android-arm && break
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "APK build failed (attempt $attempt); retrying after 10s..."
+            sleep 10
+          done
 
       # ── Extract version ───────────────────────────────────────────
       - name: Extract version
