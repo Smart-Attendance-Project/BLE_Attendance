@@ -3,8 +3,91 @@ import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 
+import 'camera_lighting_tuner.dart';
 import 'liveness_detector.dart';
+
+/// Combined result of one live stream frame: ML Kit detection, face-aware
+/// luminance diagnostics, and auto-exposure tuning status.
+class StreamFrameEvaluation {
+  const StreamFrameEvaluation({
+    required this.feedback,
+    required this.luminanceMetrics,
+    required this.exposureSettling,
+  });
+
+  final LivenessStreamFeedback feedback;
+  final FaceLuminanceMetrics luminanceMetrics;
+  final bool exposureSettling;
+}
+
+/// Runs ML Kit face detection, face-region luminance sampling, closed-loop
+/// camera AE/AF tuning, and liveness stream gating in a single shared pass.
+Future<StreamFrameEvaluation?> evaluateStreamFrameWithTuning({
+  required CameraImage image,
+  required CameraController controller,
+  required FaceDetector faceDetector,
+  required LivenessDetector livenessDetector,
+  required CameraLightingTuner lightingTuner,
+}) async {
+  final inputImage = LivenessDetector.inputImageFromCameraImage(
+    image: image,
+    camera: controller.description,
+  );
+  if (inputImage == null) return null;
+
+  final faces = await faceDetector.processImage(inputImage);
+  final sensorOrientation = controller.description.sensorOrientation;
+  final normalizedRot = ((sensorOrientation % 360) + 360) % 360;
+  final swapAxes = normalizedRot == 90 || normalizedRot == 270;
+  final uprightW = swapAxes ? image.height : image.width;
+  final uprightH = swapAxes ? image.width : image.height;
+  final singleBbox = faces.length == 1 ? faces.first.boundingBox : null;
+
+  final metrics = LivenessDetector.analyzeStreamLuminance(
+    image,
+    uprightBbox: singleBbox,
+    sensorOrientation: sensorOrientation,
+  );
+
+  final tuningTriggered = await lightingTuner.tuneFromFrame(
+    metrics,
+    uprightBbox: singleBbox,
+    uprightW: uprightW,
+    uprightH: uprightH,
+  );
+
+  final feedback = livenessDetector.processStreamFrame(
+    faces: faces,
+    imageWidth: image.width,
+    imageHeight: image.height,
+    luminance: metrics.frameLuma,
+    faceLuminance: metrics.hasFace ? metrics.faceLuma : null,
+  );
+
+  return StreamFrameEvaluation(
+    feedback: feedback,
+    luminanceMetrics: metrics,
+    exposureSettling: tuningTriggered || lightingTuner.isSettling,
+  );
+}
+
+/// Resolves the user-facing stream status message, surfacing active camera
+/// lighting calibration instead of premature failure hints while EV settles.
+String resolveStreamStatusMessage(StreamFrameEvaluation eval) {
+  final feedback = eval.feedback;
+  if (eval.exposureSettling &&
+      (feedback.status == LivenessStreamStatus.tooBright ||
+          feedback.status == LivenessStreamStatus.tooDark ||
+          feedback.passiveReady ||
+          feedback.status == LivenessStreamStatus.passed)) {
+    return eval.luminanceMetrics.isHighLight
+        ? 'Adjusting camera for bright light…'
+        : 'Adjusting camera lighting…';
+  }
+  return feedback.message;
+}
 
 /// Resolves oval guide border color consistently across face registration and
 /// attendance verification screens.

@@ -122,39 +122,128 @@ class FaceRecognizer {
     return result;
   }
 
-  /// Preprocesses face image with brightness boost, contrast adjustment,
-  /// and histogram equalization.
+  /// Preprocesses face image with adaptive brightness, highlight compression,
+  /// side-light balancing, and histogram equalization.
+  ///
+  /// Preserves the standard boost in normal indoor lighting so existing
+  /// registered embeddings remain compatible, while preventing highlight
+  /// clipping and glare amplification in high-luminance or unevenly lit scenes.
   static img.Image preprocessFace(img.Image src) {
     final result = src.clone();
-    
-    // 1. Brightness boost
-    const double brightnessBoost = 15.0;
-    // 2. Contrast adjustment
-    const double contrastFactor = 1.15; // > 1 increases contrast
+    final w = result.width;
+    final h = result.height;
+    if (w == 0 || h == 0) return result;
 
-    for (int y = 0; y < result.height; y++) {
-      for (int x = 0; x < result.width; x++) {
+    final lighting = analyzeFaceLighting(result);
+    final avg = lighting['avg'] ?? 128.0;
+    final diff = lighting['diff'] ?? 0.0;
+
+    // Balance harsh side-lighting smoothly across the horizontal axis so one
+    // cheek isn't blown out while the other sits in deep shadow.
+    if (diff > 50.0) {
+      _balanceHorizontalLighting(result, targetAvg: avg.clamp(95.0, 155.0));
+    }
+
+    final isHighLight = avg > 155.0;
+    final double brightnessBoost = isHighLight
+        ? (-((avg - 155.0) * 0.4)).clamp(-22.0, 0.0)
+        : 15.0;
+    final double contrastFactor = isHighLight ? 1.0 : 1.15;
+
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
         final pixel = result.getPixel(x, y);
-        
-        // Boost brightness
+
         double r = pixel.r.toDouble() + brightnessBoost;
         double g = pixel.g.toDouble() + brightnessBoost;
         double b = pixel.b.toDouble() + brightnessBoost;
 
-        // Adjust contrast: new_val = 128 + (old_val - 128) * factor
         r = 128.0 + (r - 128.0) * contrastFactor;
         g = 128.0 + (g - 128.0) * contrastFactor;
         b = 128.0 + (b - 128.0) * contrastFactor;
 
-        // Clamp to [0, 255]
+        if (isHighLight) {
+          r = _compressHighlight(r);
+          g = _compressHighlight(g);
+          b = _compressHighlight(b);
+        }
+
         pixel.r = r.clamp(0.0, 255.0);
         pixel.g = g.clamp(0.0, 255.0);
         pixel.b = b.clamp(0.0, 255.0);
       }
     }
 
-    // 3. Histogram equalization
-    return equalizeLighting(result);
+    final equalized = equalizeLighting(result);
+    if (!isHighLight) {
+      return equalized;
+    }
+
+    // In bright glare, blend equalized output with the highlight-compressed
+    // frame so per-channel histogram stretching does not amplify noise.
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        final eqP = equalized.getPixel(x, y);
+        final baseP = result.getPixel(x, y);
+        eqP.r = (0.65 * eqP.r.toDouble() + 0.35 * baseP.r.toDouble()).clamp(0.0, 255.0);
+        eqP.g = (0.65 * eqP.g.toDouble() + 0.35 * baseP.g.toDouble()).clamp(0.0, 255.0);
+        eqP.b = (0.65 * eqP.b.toDouble() + 0.35 * baseP.b.toDouble()).clamp(0.0, 255.0);
+      }
+    }
+    return equalized;
+  }
+
+  static double _compressHighlight(double v) {
+    if (v <= 215.0) return v;
+    return 215.0 + (v - 215.0) * 0.55;
+  }
+
+  static void _balanceHorizontalLighting(
+    img.Image image, {
+    required double targetAvg,
+  }) {
+    final w = image.width;
+    final h = image.height;
+    if (w < 2 || h == 0) return;
+
+    final midX = w ~/ 2;
+    double leftSum = 0.0;
+    double rightSum = 0.0;
+    int leftCount = 0;
+    int rightCount = 0;
+
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        final p = image.getPixel(x, y);
+        final lum =
+            0.299 * p.r.toDouble() +
+            0.587 * p.g.toDouble() +
+            0.114 * p.b.toDouble();
+        if (x < midX) {
+          leftSum += lum;
+          leftCount++;
+        } else {
+          rightSum += lum;
+          rightCount++;
+        }
+      }
+    }
+
+    final avgLeft = leftCount > 0 ? leftSum / leftCount : targetAvg;
+    final avgRight = rightCount > 0 ? rightSum / rightCount : targetAvg;
+    final leftGain = (targetAvg / max(avgLeft, 25.0)).clamp(0.65, 1.45);
+    final rightGain = (targetAvg / max(avgRight, 25.0)).clamp(0.65, 1.45);
+
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        final t = x / (w - 1);
+        final gain = leftGain + (rightGain - leftGain) * t;
+        final p = image.getPixel(x, y);
+        p.r = (p.r.toDouble() * gain).clamp(0.0, 255.0);
+        p.g = (p.g.toDouble() * gain).clamp(0.0, 255.0);
+        p.b = (p.b.toDouble() * gain).clamp(0.0, 255.0);
+      }
+    }
   }
 
   /// Generate a 192-dimensional embedding from a cropped face image.

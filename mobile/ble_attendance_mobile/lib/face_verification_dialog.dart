@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 
+import 'ml/camera_lighting_tuner.dart';
 import 'ml/face_capture_overlay.dart';
 import 'ml/face_recognizer.dart';
 import 'ml/liveness_detector.dart';
@@ -51,6 +52,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   );
   final FaceRecognizer _recognizer = FaceRecognizer();
   final LivenessDetector _livenessDetector = LivenessDetector();
+  final CameraLightingTuner _lightingTuner = CameraLightingTuner();
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
 
   // State
@@ -102,6 +104,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   @override
   void dispose() {
     _flashCoordinator?.dispose();
+    _lightingTuner.dispose();
     _stopImageStream();
     _cam?.dispose();
     _faceDetector.close();
@@ -163,6 +166,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
             : ImageFormatGroup.bgra8888,
       );
       await _cam!.initialize();
+      await _lightingTuner.init(_cam!);
 
       if (mounted) {
         setState(() {
@@ -236,21 +240,15 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         _isProcessingFrame = true;
 
         try {
-          final inputImage = LivenessDetector.inputImageFromCameraImage(
+          final eval = await evaluateStreamFrameWithTuning(
             image: image,
-            camera: _cam!.description,
+            controller: _cam!,
+            faceDetector: _faceDetector,
+            livenessDetector: _livenessDetector,
+            lightingTuner: _lightingTuner,
           );
-          if (inputImage == null) return;
-
-          final luminance = LivenessDetector.calculateLuminance(image);
-          final faces = await _faceDetector.processImage(inputImage);
-
-          final feedback = _livenessDetector.processStreamFrame(
-            faces: faces,
-            imageWidth: image.width,
-            imageHeight: image.height,
-            luminance: luminance,
-          );
+          if (eval == null) return;
+          final feedback = eval.feedback;
 
           if (mounted &&
               _phase == _Phase.capturing &&
@@ -260,12 +258,13 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
             _lastFaceBbox = feedback.face?.boundingBox;
             setState(() {
               _streamFeedback = feedback;
-              _statusText = feedback.message;
+              _statusText = resolveStreamStatusMessage(eval);
             });
 
             // Step 1: Capture a clean untinted still photo first so UIDAI &
             // SilentFace evaluate natural lighting before screen flash starts.
             if (!_processing &&
+                !eval.exposureSettling &&
                 _lastFaceBbox != null &&
                 (feedback.passiveReady ||
                     feedback.status == LivenessStreamStatus.passed)) {
@@ -390,14 +389,21 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       final avgBrightness = lighting['avg']!;
       final lightingDiff = lighting['diff']!;
 
-      if (avgBrightness < 80.0) {
+      if (avgBrightness < 65.0) {
         _handleFailedAttempt(
           'Too dark (${avgBrightness.toStringAsFixed(0)}/255). Move to a well-lit area.',
         );
         return;
       }
 
-      if (lightingDiff > 75.0) {
+      if (avgBrightness > 232.0) {
+        _handleFailedAttempt(
+          'Too bright / glare (${avgBrightness.toStringAsFixed(0)}/255). Angle slightly away from direct light.',
+        );
+        return;
+      }
+
+      if (lightingDiff > 90.0) {
         _handleFailedAttempt(
           'Lighting is too uneven. Avoid direct side/backlight.',
         );
@@ -489,6 +495,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       _handleFailedAttempt('Could not start light check stream. Try again.');
       return;
     }
+    await _lightingTuner.lockExposureForFlash();
     _flashCoordinator?.start();
   }
 
@@ -505,6 +512,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
     });
 
     await _stopImageStream();
+    await _lightingTuner.unlockExposureAfterFlash();
 
     if (pendingStill == null) {
       _handleFailedAttempt('Verification state reset. Please try again.');
@@ -530,6 +538,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
   void _handleFailedAttempt(String message) {
     _flashCoordinator?.cancel();
+    _lightingTuner.unlockExposureAfterFlash();
     _pendingStillLiveness = null;
     _pendingBestDist = null;
     _needsFlashBboxRefresh = false;

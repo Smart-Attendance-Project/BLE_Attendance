@@ -1,8 +1,11 @@
 import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:ble_attendance_mobile/ml/camera_lighting_tuner.dart';
 import 'package:ble_attendance_mobile/ml/face_capture_overlay.dart';
+import 'package:ble_attendance_mobile/ml/face_recognizer.dart';
 import 'package:ble_attendance_mobile/ml/liveness_detector.dart';
+import 'package:camera/camera.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
@@ -553,6 +556,158 @@ void main() {
       );
       expect(evaluateCombinedLiveness(liveBorderlineUidai, outdoorFlash), isNotNull);
       expect(evaluateCombinedLiveness(liveStrongBoth, outdoorFlash), isNull);
+    });
+  });
+
+  group('CameraLightingTuner & face-aware luminance tuning', () {
+    test('lowers EV on high luminous glare, lifts EV in dark backlight, and stays steady in sweet spot', () {
+      const brightFace = FaceLuminanceMetrics(
+        frameLuma: 150.0,
+        faceLuma: 210.0,
+        highlightClipRatio: 0.20,
+        shadowRatio: 0.0,
+        hasFace: true,
+      );
+      final steppedDown = CameraLightingTuner.computeNextExposureOffset(
+        metrics: brightFace,
+        currentEv: 0.0,
+        minEv: -2.0,
+        maxEv: 2.0,
+        stepSize: 0.25,
+      );
+      expect(steppedDown, lessThan(0.0));
+      expect(steppedDown, greaterThanOrEqualTo(-2.0));
+
+      const dimBacklitFace = FaceLuminanceMetrics(
+        frameLuma: 205.0,
+        faceLuma: 65.0,
+        highlightClipRatio: 0.0,
+        shadowRatio: 0.40,
+        hasFace: true,
+      );
+      final steppedUp = CameraLightingTuner.computeNextExposureOffset(
+        metrics: dimBacklitFace,
+        currentEv: 0.0,
+        minEv: -2.0,
+        maxEv: 2.0,
+        stepSize: 0.25,
+      );
+      expect(steppedUp, greaterThan(0.0));
+      expect(steppedUp, lessThanOrEqualTo(2.0));
+
+      const idealFace = FaceLuminanceMetrics(
+        frameLuma: 140.0,
+        faceLuma: 132.0,
+        highlightClipRatio: 0.01,
+        shadowRatio: 0.02,
+        hasFace: true,
+      );
+      final unchanged = CameraLightingTuner.computeNextExposureOffset(
+        metrics: idealFace,
+        currentEv: -0.5,
+        minEv: -2.0,
+        maxEv: 2.0,
+        stepSize: 0.25,
+      );
+      expect(unchanged, -0.5);
+    });
+
+    test('advances by coarse stepSize and clamps to hardware EV bounds', () {
+      const mildBright = FaceLuminanceMetrics(
+        frameLuma: 170.0,
+        faceLuma: 165.0,
+        highlightClipRatio: 0.02,
+        shadowRatio: 0.0,
+        hasFace: true,
+      );
+      // With 0.5 EV coarse steps, a small delta still moves 1 step (-0.5)
+      final coarse = CameraLightingTuner.computeNextExposureOffset(
+        metrics: mildBright,
+        currentEv: 0.0,
+        minEv: -1.0,
+        maxEv: 1.0,
+        stepSize: 0.5,
+      );
+      expect(coarse, -0.5);
+
+      // Clamped at minEv
+      final clamped = CameraLightingTuner.computeNextExposureOffset(
+        metrics: mildBright,
+        currentEv: -1.0,
+        minEv: -1.0,
+        maxEv: 1.0,
+        stepSize: 0.5,
+      );
+      expect(clamped, -1.0);
+    });
+
+    test('mirrors X metering coordinate for front camera preview space', () {
+      final frontPoint = CameraLightingTuner.computeMeteringPoint(
+        uprightBbox: const Rect.fromLTWH(20, 40, 80, 100),
+        uprightW: 400,
+        uprightH: 400,
+        lensDirection: CameraLensDirection.front,
+      );
+      // Face center X is 60/400 = 0.15 -> mirrored to 0.85
+      expect(frontPoint.dx, closeTo(0.85, 1e-6));
+      expect(frontPoint.dy, closeTo(90.0 / 400.0, 1e-6));
+    });
+
+    test('samples face luminance separately from bright background in NV21 and uses faceLuminance in gate', () {
+      const w = 160;
+      const h = 120;
+      final bytes = Uint8List(w * h + (w * h) ~/ 2);
+      // Bright background (242) across full frame
+      bytes.fillRange(0, w * h, 242);
+      // Well-exposed face region (130) inside [40..120, 20..100]
+      for (int y = 20; y < 100; y++) {
+        for (int x = 40; x < 120; x++) {
+          bytes[y * w + x] = 130;
+        }
+      }
+      final planes = [RawImagePlane(bytes: bytes, bytesPerRow: w, bytesPerPixel: 1)];
+      final metrics = LivenessDetector.analyzeStreamLuminanceFromPlanes(
+        planes: planes,
+        imageWidth: w,
+        imageHeight: h,
+        isBgra: false,
+        uprightBbox: const Rect.fromLTWH(40, 20, 80, 80),
+        sensorOrientation: 0,
+      );
+
+      expect(metrics.hasFace, isTrue);
+      expect(metrics.frameLuma, greaterThan(190.0));
+      expect(metrics.faceLuma, closeTo(130.0, 1.0));
+      expect(metrics.highlightClipRatio, closeTo(0.0, 1e-6));
+
+      final detector = LivenessDetector()..passiveEnabled = false;
+      final feedback = detector.processStreamFrame(
+        faces: [_makeFace(boundingBox: const Rect.fromLTWH(40, 20, 40, 40))],
+        imageWidth: w,
+        imageHeight: h,
+        luminance: metrics.frameLuma,
+        faceLuminance: metrics.faceLuma,
+      );
+      // Should not falsely fail as tooBright due to the bright window behind the face
+      expect(feedback.status, isNot(LivenessStreamStatus.tooBright));
+    });
+
+    test('FaceRecognizer.preprocessFace balances harsh side-lighting and softens high-light glare', () {
+      // Synthetic side-lit face: left half dark (55), right half bright (220)
+      final sideLit = img.Image(width: 60, height: 60);
+      for (int y = 0; y < 60; y++) {
+        for (int x = 0; x < 60; x++) {
+          final base = x < 30 ? 55 : 220;
+          final tex = (x + y) % 10;
+          sideLit.setPixelRgb(x, y, base + tex, base + tex, base + tex);
+        }
+      }
+      final before = FaceRecognizer.analyzeFaceLighting(sideLit);
+      expect(before['diff']!, greaterThan(100.0));
+
+      final processed = FaceRecognizer.preprocessFace(sideLit);
+      final after = FaceRecognizer.analyzeFaceLighting(processed);
+      expect(after['diff']!, lessThan(before['diff']!));
     });
   });
 }

@@ -1,0 +1,114 @@
+name: Build Face Check Debug APK
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-debug-apk:
+    name: Build Face Check Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.7'
+          cache: true
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-face-check-${{ hashFiles('mobile/face_check_app/android/**/*.gradle*', 'mobile/face_check_app/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/face_check_app/pubspec.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-face-check-
+            ${{ runner.os }}-gradle-
+
+      - name: Install Flutter packages
+        working-directory: mobile/face_check_app
+        run: flutter pub get
+
+      - name: Analyze Face Check app
+        working-directory: mobile/face_check_app
+        run: flutter analyze
+
+      - name: Run Face Check tests
+        working-directory: mobile/face_check_app
+        run: flutter test --reporter expanded
+
+      - name: Build Debug APK
+        working-directory: mobile/face_check_app
+        run: |
+          for attempt in 1 2; do
+            flutter build apk --debug && break
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "Debug APK build failed (attempt $attempt); retrying after 10s..."
+            sleep 10
+          done
+
+      - name: Extract version
+        id: version
+        working-directory: mobile/face_check_app
+        run: |
+          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          BUILD=$(echo "$VERSION" | tr '+' '-')
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+
+          echo "tag=face-check-v${BUILD}-${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "name=Face Check Debug ${BUILD} (${SHORT_SHA})" >> $GITHUB_OUTPUT
+          echo "apk=face_check-debug-${BUILD}-${SHORT_SHA}.apk" >> $GITHUB_OUTPUT
+
+      - name: Prepare Debug APK artifact
+        run: |
+          cp mobile/face_check_app/build/app/outputs/flutter-apk/app-debug.apk \
+             "${{ steps.version.outputs.apk }}"
+
+      - name: Upload Debug APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: face-check-debug-apk
+          path: ${{ steps.version.outputs.apk }}
+          retention-days: 30
+
+      - name: Publish Debug APK Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.name }}
+          prerelease: true
+          body: |
+            **Commit:** ${{ github.sha }}
+            **Branch:** ${{ github.ref_name }}
+            **Triggered by:** ${{ github.actor }}
+
+            Auto-generated standalone Face Check Debug APK for testing on-device face registration, liveness, and auto-lighting camera tuning.
+
+            | File | Build Type |
+            |------|------------|
+            | `${{ steps.version.outputs.apk }}` | Universal Debug APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`) |
+          files: |
+            ${{ steps.version.outputs.apk }}
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

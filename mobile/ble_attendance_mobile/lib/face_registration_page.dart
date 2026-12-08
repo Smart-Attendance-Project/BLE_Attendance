@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 
+import 'ml/camera_lighting_tuner.dart';
 import 'ml/face_capture_overlay.dart';
 import 'ml/face_recognizer.dart';
 import 'ml/liveness_detector.dart';
@@ -39,6 +40,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
   );
   final FaceRecognizer _recognizer = FaceRecognizer();
   final LivenessDetector _livenessDetector = LivenessDetector();
+  final CameraLightingTuner _lightingTuner = CameraLightingTuner();
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
 
   bool _initialising = true;
@@ -107,6 +109,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
             : ImageFormatGroup.bgra8888,
       );
       await _cameraController!.initialize();
+      await _lightingTuner.init(_cameraController!);
 
       if (mounted) {
         setState(() => _initialising = false);
@@ -125,6 +128,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
   @override
   void dispose() {
     _flashCoordinator?.dispose();
+    _lightingTuner.dispose();
     _stopImageStream();
     _cameraController?.dispose();
     _faceDetector.close();
@@ -192,21 +196,15 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         _isProcessingFrame = true;
 
         try {
-          final inputImage = LivenessDetector.inputImageFromCameraImage(
+          final eval = await evaluateStreamFrameWithTuning(
             image: image,
-            camera: _cameraController!.description,
+            controller: _cameraController!,
+            faceDetector: _faceDetector,
+            livenessDetector: _livenessDetector,
+            lightingTuner: _lightingTuner,
           );
-          if (inputImage == null) return;
-
-          final luminance = LivenessDetector.calculateLuminance(image);
-          final faces = await _faceDetector.processImage(inputImage);
-
-          final feedback = _livenessDetector.processStreamFrame(
-            faces: faces,
-            imageWidth: image.width,
-            imageHeight: image.height,
-            luminance: luminance,
-          );
+          if (eval == null) return;
+          final feedback = eval.feedback;
 
           if (mounted &&
               !_isCapturingStill &&
@@ -216,10 +214,11 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
             _lastFaceBbox = feedback.face?.boundingBox;
             setState(() {
               _streamFeedback = feedback;
-              _statusText = feedback.message;
+              _statusText = resolveStreamStatusMessage(eval);
             });
 
             if (!_processing &&
+                !eval.exposureSettling &&
                 _lastFaceBbox != null &&
                 (feedback.passiveReady ||
                     feedback.status == LivenessStreamStatus.passed)) {
@@ -424,6 +423,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
         _resetToRetry('Could not start light check stream. Try again.');
         return;
       }
+      await _lightingTuner.lockExposureForFlash();
       _flashCoordinator?.start();
     } catch (e) {
       _resetToRetry('Error: ${_shortError(e)}');
@@ -449,6 +449,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
     });
 
     await _stopImageStream();
+    await _lightingTuner.unlockExposureAfterFlash();
 
     if (pendingStill == null || embedding == null) {
       _resetToRetry('Registration state reset. Please try again.');
@@ -508,6 +509,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
 
   void _resetToRetry(String message) {
     _flashCoordinator?.cancel();
+    _lightingTuner.unlockExposureAfterFlash();
     _pendingStillLiveness = null;
     _pendingEmbedding = null;
     _needsFlashBboxRefresh = false;
