@@ -55,27 +55,35 @@ jobs:
       #   KEY_ALIAS         – key alias inside the keystore
       #   KEY_PASSWORD      – key password
       #   STORE_PASSWORD    – keystore password
-      - name: Decode keystore
+      - name: Decode keystore (if configured)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > $RUNNER_TEMP/release.jks
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          else
+            echo "KEYSTORE_BASE64 not set; release APK will use debug signing."
+          fi
 
       # ── Write key.properties ──────────────────────────────────────
-      - name: Write key.properties
+      - name: Write key.properties (if configured)
         env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
         run: |
-          cat > mobile/ble_attendance_mobile/android/key.properties << EOF
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ] && [ -n "$STORE_PASSWORD" ]; then
+            cat > mobile/ble_attendance_mobile/android/key.properties << EOF
           storeFile=$RUNNER_TEMP/release.jks
           storePassword=$STORE_PASSWORD
           keyAlias=$KEY_ALIAS
           keyPassword=$KEY_PASSWORD
           EOF
-
-          sed -i 's/^[[:space:]]*//' mobile/ble_attendance_mobile/android/key.properties
+            sed -i 's/^[[:space:]]*//' mobile/ble_attendance_mobile/android/key.properties
+          else
+            rm -f mobile/ble_attendance_mobile/android/key.properties
+          fi
 
       # ── Install Flutter dependencies ──────────────────────────────
       - name: Install Flutter packages
@@ -86,9 +94,13 @@ jobs:
       - name: Build release APKs (split per ABI)
         working-directory: mobile/ble_attendance_mobile
         run: |
+          DART_DEFINES=""
+          if [ -n "${{ secrets.API_BASE_URL }}" ]; then
+            DART_DEFINES="--dart-define=API_BASE_URL=${{ secrets.API_BASE_URL }}"
+          fi
           for attempt in 1 2; do
             flutter build apk --release --split-per-abi \
-              --target-platform android-arm64,android-arm && break
+              --target-platform android-arm64,android-arm $DART_DEFINES && break
             if [ "$attempt" -eq 2 ]; then
               exit 1
             fi
@@ -116,6 +128,15 @@ jobs:
 
           mv mobile/ble_attendance_mobile/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \
              ble_attendance-arm32-${{ steps.version.outputs.tag }}.apk
+
+      - name: Upload BLE APKs workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ble-attendance-apks
+          path: |
+            ble_attendance-arm64-${{ steps.version.outputs.tag }}.apk
+            ble_attendance-arm32-${{ steps.version.outputs.tag }}.apk
+          retention-days: 30
 
       # ── Create GitHub Release and upload APKs ─────────────────────
       - name: Create Release and upload APKs
