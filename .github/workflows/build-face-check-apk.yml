@@ -55,11 +55,12 @@ jobs:
         working-directory: mobile/face_check_app
         run: flutter test --reporter expanded
 
-      - name: Build Debug APK
+      - name: Build Debug APK (arm64-v8a)
         working-directory: mobile/face_check_app
         run: |
           for attempt in 1 2; do
-            flutter build apk --debug && break
+            flutter build apk --debug --split-per-abi \
+              --target-platform android-arm64 && break
             if [ "$attempt" -eq 2 ]; then
               exit 1
             fi
@@ -77,11 +78,11 @@ jobs:
 
           echo "tag=face-check-v${BUILD}-${SHORT_SHA}" >> $GITHUB_OUTPUT
           echo "name=Face Check Debug ${BUILD} (${SHORT_SHA})" >> $GITHUB_OUTPUT
-          echo "apk=face_check-debug-${BUILD}-${SHORT_SHA}.apk" >> $GITHUB_OUTPUT
+          echo "apk=face_check-arm64-debug-${BUILD}-${SHORT_SHA}.apk" >> $GITHUB_OUTPUT
 
       - name: Prepare Debug APK artifact
         run: |
-          cp mobile/face_check_app/build/app/outputs/flutter-apk/app-debug.apk \
+          cp mobile/face_check_app/build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk \
              "${{ steps.version.outputs.apk }}"
 
       - name: Upload Debug APK workflow artifact
@@ -106,7 +107,7 @@ jobs:
 
             | File | Build Type |
             |------|------------|
-            | `${{ steps.version.outputs.apk }}` | Universal Debug APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`) |
+            | `${{ steps.version.outputs.apk }}` | `arm64-v8a` Debug APK |
           files: |
             ${{ steps.version.outputs.apk }}
           fail_on_unmatched_files: true
