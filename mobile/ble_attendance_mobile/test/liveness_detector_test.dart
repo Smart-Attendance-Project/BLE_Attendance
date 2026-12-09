@@ -1,8 +1,11 @@
 import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:ble_attendance_mobile/ml/camera_lighting_tuner.dart';
 import 'package:ble_attendance_mobile/ml/face_capture_overlay.dart';
+import 'package:ble_attendance_mobile/ml/face_recognizer.dart';
 import 'package:ble_attendance_mobile/ml/liveness_detector.dart';
+import 'package:camera/camera.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
@@ -553,6 +556,310 @@ void main() {
       );
       expect(evaluateCombinedLiveness(liveBorderlineUidai, outdoorFlash), isNotNull);
       expect(evaluateCombinedLiveness(liveStrongBoth, outdoorFlash), isNull);
+    });
+
+    test('handles bright indoor tubelight rooms safely without passing flat replays', () {
+      const liveIndoor = LivenessResult(
+        isLive: true,
+        liveScore: 0.95,
+        spoofPrintScore: 0.04,
+        spoofReplayScore: 0.08,
+        nnLiveScore: 0.58,
+        uidaiAttempted: true,
+      );
+      const liveWeakNeural = LivenessResult(
+        isLive: true,
+        liveScore: 0.92,
+        spoofPrintScore: 0.08,
+        spoofReplayScore: 0.15,
+        nnLiveScore: 0.45,
+        uidaiAttempted: true,
+      );
+      const indoorPositiveFlash = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: 0.30,
+        normDeltaRB: 0.0018,
+        positiveZones: 2,
+        avgLuma: 165.0,
+      );
+      const indoorFlatReplay = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: 0.02,
+        normDeltaRB: 0.0001,
+        positiveZones: 0,
+        avgLuma: 165.0,
+      );
+
+      expect(evaluateCombinedLiveness(liveIndoor, indoorPositiveFlash), isNull);
+      expect(evaluateCombinedLiveness(liveWeakNeural, indoorPositiveFlash), isNotNull);
+      expect(evaluateCombinedLiveness(liveIndoor, indoorFlatReplay), isNotNull);
+    });
+
+    test('ScreenFlashBrightnessController handles missing platform plugin safely', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await ScreenFlashBrightnessController.beginFlashEnvironment();
+      await ScreenFlashBrightnessController.endFlashEnvironment();
+      await ScreenFlashBrightnessController.boostToMax();
+      await ScreenFlashBrightnessController.restore();
+      expect(LivenessDetector.uidaiMaxFaceArea, 17.5);
+      expect(FlashColor.red.screenColor.toARGB32(), 0xFFFF4D00);
+      expect(FlashColor.blue.screenColor.toARGB32(), 0xFF00FFFF);
+    });
+  });
+
+  group('CameraLightingTuner & face-aware luminance tuning', () {
+    test('lowers EV on high luminous glare, lifts EV in dark backlight, and stays steady in sweet spot', () {
+      const brightFace = FaceLuminanceMetrics(
+        frameLuma: 150.0,
+        faceLuma: 210.0,
+        highlightClipRatio: 0.20,
+        shadowRatio: 0.0,
+        hasFace: true,
+      );
+      final steppedDown = CameraLightingTuner.computeNextExposureOffset(
+        metrics: brightFace,
+        currentEv: 0.0,
+        minEv: -2.0,
+        maxEv: 2.0,
+        stepSize: 0.25,
+      );
+      expect(steppedDown, lessThan(0.0));
+      expect(steppedDown, greaterThanOrEqualTo(-2.0));
+
+      const dimBacklitFace = FaceLuminanceMetrics(
+        frameLuma: 205.0,
+        faceLuma: 65.0,
+        highlightClipRatio: 0.0,
+        shadowRatio: 0.40,
+        hasFace: true,
+      );
+      final steppedUp = CameraLightingTuner.computeNextExposureOffset(
+        metrics: dimBacklitFace,
+        currentEv: 0.0,
+        minEv: -2.0,
+        maxEv: 2.0,
+        stepSize: 0.25,
+      );
+      expect(steppedUp, greaterThan(0.0));
+      expect(steppedUp, lessThanOrEqualTo(2.0));
+
+      const idealFace = FaceLuminanceMetrics(
+        frameLuma: 140.0,
+        faceLuma: 132.0,
+        highlightClipRatio: 0.01,
+        shadowRatio: 0.02,
+        hasFace: true,
+      );
+      final unchanged = CameraLightingTuner.computeNextExposureOffset(
+        metrics: idealFace,
+        currentEv: -0.5,
+        minEv: -2.0,
+        maxEv: 2.0,
+        stepSize: 0.25,
+      );
+      expect(unchanged, -0.5);
+    });
+
+    test('advances by coarse stepSize and clamps to hardware EV bounds', () {
+      const mildBright = FaceLuminanceMetrics(
+        frameLuma: 170.0,
+        faceLuma: 165.0,
+        highlightClipRatio: 0.02,
+        shadowRatio: 0.0,
+        hasFace: true,
+      );
+      final coarse = CameraLightingTuner.computeNextExposureOffset(
+        metrics: mildBright,
+        currentEv: 0.0,
+        minEv: -1.0,
+        maxEv: 1.0,
+        stepSize: 0.5,
+      );
+      expect(coarse, -0.5);
+
+      final clamped = CameraLightingTuner.computeNextExposureOffset(
+        metrics: mildBright,
+        currentEv: -1.0,
+        minEv: -1.0,
+        maxEv: 1.0,
+        stepSize: 0.5,
+      );
+      expect(clamped, -1.0);
+    });
+
+    test('mirrors X metering coordinate for front camera preview space', () {
+      final frontPoint = CameraLightingTuner.computeMeteringPoint(
+        uprightBbox: const Rect.fromLTWH(20, 40, 80, 100),
+        uprightW: 400,
+        uprightH: 400,
+        lensDirection: CameraLensDirection.front,
+      );
+      expect(frontPoint.dx, closeTo(0.85, 1e-6));
+      expect(frontPoint.dy, closeTo(90.0 / 400.0, 1e-6));
+    });
+
+    test('samples face luminance separately from bright background in NV21 and uses faceLuminance in gate', () {
+      const w = 160;
+      const h = 120;
+      final bytes = Uint8List(w * h + (w * h) ~/ 2);
+      bytes.fillRange(0, w * h, 242);
+      for (int y = 20; y < 100; y++) {
+        for (int x = 40; x < 120; x++) {
+          bytes[y * w + x] = 130;
+        }
+      }
+      final planes = [RawImagePlane(bytes: bytes, bytesPerRow: w, bytesPerPixel: 1)];
+      final metrics = LivenessDetector.analyzeStreamLuminanceFromPlanes(
+        planes: planes,
+        imageWidth: w,
+        imageHeight: h,
+        isBgra: false,
+        uprightBbox: const Rect.fromLTWH(40, 20, 80, 80),
+        sensorOrientation: 0,
+      );
+
+      expect(metrics.hasFace, isTrue);
+      expect(metrics.frameLuma, greaterThan(190.0));
+      expect(metrics.faceLuma, closeTo(130.0, 1.0));
+      expect(metrics.highlightClipRatio, closeTo(0.0, 1e-6));
+
+      final detector = LivenessDetector()..passiveEnabled = false;
+      final feedback = detector.processStreamFrame(
+        faces: [_makeFace(boundingBox: const Rect.fromLTWH(40, 20, 40, 40))],
+        imageWidth: w,
+        imageHeight: h,
+        luminance: metrics.frameLuma,
+        faceLuminance: metrics.faceLuma,
+      );
+      expect(feedback.status, isNot(LivenessStreamStatus.tooBright));
+    });
+
+    test('FaceRecognizer.preprocessFace balances harsh side-lighting and sunlight glare', () {
+      final sideLit = img.Image(width: 60, height: 60);
+      for (int y = 0; y < 60; y++) {
+        for (int x = 0; x < 60; x++) {
+          final base = x < 30 ? 55 : 220;
+          final tex = (x + y) % 10;
+          sideLit.setPixelRgb(x, y, base + tex, base + tex, base + tex);
+        }
+      }
+      final before = FaceRecognizer.analyzeFaceLighting(sideLit);
+      expect(before['diff']!, greaterThan(100.0));
+
+      final processed = FaceRecognizer.preprocessFace(sideLit);
+      final after = FaceRecognizer.analyzeFaceLighting(processed);
+      expect(after['diff']!, lessThan(before['diff']!));
+
+      final sunlit = img.Image(width: 64, height: 64);
+      for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+          final tex = (x * 3 + y * 5) % 20;
+          sunlit.setPixelRgb(
+            x,
+            y,
+            (225 + tex).clamp(0, 255),
+            (195 + tex).clamp(0, 255),
+            (145 + tex).clamp(0, 255),
+          );
+        }
+      }
+      final beforeStats = FaceRecognizer.analyzeFaceLighting(sunlit);
+      expect(beforeStats['avg']!, greaterThan(185.0));
+
+      final processedSun = FaceRecognizer.preprocessFace(sunlit);
+      final afterStats = FaceRecognizer.analyzeFaceLighting(processedSun);
+      expect(afterStats['avg']!, lessThan(beforeStats['avg']!));
+      expect(afterStats['avg']!, inInclusiveRange(95.0, 165.0));
+
+      double rSum = 0, bSum = 0;
+      for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+          final p = processedSun.getPixel(x, y);
+          rSum += p.r.toDouble();
+          bSum += p.b.toDouble();
+        }
+      }
+      final rbDiffAfter = (rSum - bSum).abs() / (64 * 64);
+      expect(rbDiffAfter, lessThan(45.0));
+    });
+
+    test('LivenessDetector tone-mapping activates only on extreme scenes and preserves hue', () {
+      expect(
+        LivenessDetector.computeToneMappingGamma(
+          avgFaceLuma: 128.0,
+          highlightRatio: 0.02,
+        ),
+        isNull,
+      );
+
+      final sunGamma = LivenessDetector.computeToneMappingGamma(
+        avgFaceLuma: 205.0,
+        highlightRatio: 0.25,
+      );
+      expect(sunGamma, isNotNull);
+      expect(sunGamma!, greaterThan(1.0));
+
+      final mapped = LivenessDetector.toneMapRgbPixel(230.0, 184.0, 138.0, sunGamma);
+      expect(mapped.$1, lessThan(230.0));
+      expect(mapped.$1 / mapped.$3, closeTo(230.0 / 138.0, 0.02));
+    });
+
+    test('evaluateCombinedLiveness handles EV-compensated outdoor sunlight safely', () {
+      const liveSunlight = LivenessResult(
+        isLive: true,
+        liveScore: 0.95,
+        spoofPrintScore: 0.03,
+        spoofReplayScore: 0.05,
+        nnLiveScore: 0.60,
+        uidaiAttempted: true,
+      );
+      const weakOutdoorFlashLoweredLuma = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: 0.1,
+        normDeltaRB: 0.001,
+        positiveZones: 0,
+        avgLuma: 145.0,
+      );
+      const oppositeShiftFlash = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: true,
+        brightAmbient: false,
+        deltaRB: -1.8,
+        normDeltaRB: -0.012,
+        positiveZones: 0,
+        avgLuma: 145.0,
+      );
+
+      expect(
+        evaluateCombinedLiveness(liveSunlight, weakOutdoorFlashLoweredLuma),
+        isNotNull,
+      );
+      expect(
+        evaluateCombinedLiveness(
+          liveSunlight,
+          weakOutdoorFlashLoweredLuma,
+          cameraEv: -1.0,
+        ),
+        isNull,
+      );
+      expect(
+        evaluateCombinedLiveness(
+          liveSunlight,
+          oppositeShiftFlash,
+          cameraEv: -1.0,
+        ),
+        isNotNull,
+      );
     });
   });
 }

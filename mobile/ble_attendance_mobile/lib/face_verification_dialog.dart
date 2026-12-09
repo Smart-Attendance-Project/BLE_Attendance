@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 
+import 'ml/camera_lighting_tuner.dart';
 import 'ml/face_capture_overlay.dart';
 import 'ml/face_recognizer.dart';
 import 'ml/liveness_detector.dart';
@@ -51,6 +53,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   );
   final FaceRecognizer _recognizer = FaceRecognizer();
   final LivenessDetector _livenessDetector = LivenessDetector();
+  final CameraLightingTuner _lightingTuner = CameraLightingTuner();
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
 
   // State
@@ -102,6 +105,8 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   @override
   void dispose() {
     _flashCoordinator?.dispose();
+    ScreenFlashBrightnessController.restore();
+    _lightingTuner.dispose();
     _stopImageStream();
     _cam?.dispose();
     _faceDetector.close();
@@ -115,54 +120,50 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
   // -----------------------------------------------------------------------
 
   Future<void> _init() async {
+    Future<CameraController?>? cameraFuture;
+    Future<void>? recognizerFuture;
+    Future<void>? livenessFuture;
+    CameraController? acquiredController;
     try {
-      final embStr = await _storage.read(key: 'face_embedding');
+      final storageFuture = _storage.read(key: 'face_embedding');
+      recognizerFuture = _recognizer.init();
+      livenessFuture = _livenessDetector.init();
+      cameraFuture = openInitializedFrontCamera();
+
+      final embStr = await storageFuture;
       if (embStr == null) {
+        recognizerFuture.ignore();
+        livenessFuture.ignore();
+        disposePendingCamera(cameraFuture);
         if (mounted) Navigator.of(context).pop(false);
         return;
       }
-      final decoded = jsonDecode(embStr);
-      List<List<double>> embeddingsList = [];
-      if (decoded is List) {
-        if (decoded.isNotEmpty) {
-          if (decoded[0] is List) {
-            embeddingsList = decoded
-                .map((item) => List<double>.from(item as List))
-                .toList();
-          } else {
-            embeddingsList = [List<double>.from(decoded)];
-          }
-        }
-      }
-      _savedEmbeddings = embeddingsList;
 
-      await _recognizer.init();
-      await _livenessDetector.init();
+      final results = await Future.wait<dynamic>([
+        cameraFuture,
+        recognizerFuture,
+        livenessFuture,
+      ]);
+      acquiredController = results[0] as CameraController?;
       _livenessDetector.passiveEnabled = true;
 
-      final cameras = await availableCameras();
-      if (cameras.isEmpty) {
-        if (mounted) {
-          setState(() {
-            _phase = _Phase.result;
-            _statusText = 'No camera found on this device.';
-          });
-        }
+      if (!mounted) {
+        try {
+          await acquiredController?.dispose();
+        } catch (_) {}
         return;
       }
-      final front = cameras.firstWhere(
-        (c) => c.lensDirection == CameraLensDirection.front,
-        orElse: () => cameras.first,
-      );
-      _cam = CameraController(
-        front,
-        ResolutionPreset.medium,
-        enableAudio: false,
-        imageFormatGroup: Platform.isAndroid
-            ? ImageFormatGroup.nv21
-            : ImageFormatGroup.bgra8888,
-      );
-      await _cam!.initialize();
+      if (acquiredController == null) {
+        setState(() {
+          _phase = _Phase.result;
+          _statusText = 'No camera found on this device.';
+        });
+        return;
+      }
+
+      _savedEmbeddings = _decodeSavedEmbeddings(embStr);
+      _cam = acquiredController;
+      await _lightingTuner.init(acquiredController);
 
       if (mounted) {
         setState(() {
@@ -172,6 +173,16 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         _startImageStream();
       }
     } catch (e) {
+      recognizerFuture?.ignore();
+      livenessFuture?.ignore();
+      _cam = null;
+      if (acquiredController != null) {
+        try {
+          await acquiredController.dispose();
+        } catch (_) {}
+      } else if (cameraFuture != null) {
+        disposePendingCamera(cameraFuture);
+      }
       if (mounted) {
         setState(() {
           _phase = _Phase.result;
@@ -179,6 +190,15 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         });
       }
     }
+  }
+
+  List<List<double>> _decodeSavedEmbeddings(String embStr) {
+    final decoded = jsonDecode(embStr);
+    if (decoded is! List || decoded.isEmpty) return [];
+    if (decoded[0] is List) {
+      return decoded.map((item) => List<double>.from(item as List)).toList();
+    }
+    return [List<double>.from(decoded)];
   }
 
   // -----------------------------------------------------------------------
@@ -236,21 +256,15 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         _isProcessingFrame = true;
 
         try {
-          final inputImage = LivenessDetector.inputImageFromCameraImage(
+          final eval = await evaluateStreamFrameWithTuning(
             image: image,
-            camera: _cam!.description,
+            controller: _cam!,
+            faceDetector: _faceDetector,
+            livenessDetector: _livenessDetector,
+            lightingTuner: _lightingTuner,
           );
-          if (inputImage == null) return;
-
-          final luminance = LivenessDetector.calculateLuminance(image);
-          final faces = await _faceDetector.processImage(inputImage);
-
-          final feedback = _livenessDetector.processStreamFrame(
-            faces: faces,
-            imageWidth: image.width,
-            imageHeight: image.height,
-            luminance: luminance,
-          );
+          if (eval == null) return;
+          final feedback = eval.feedback;
 
           if (mounted &&
               _phase == _Phase.capturing &&
@@ -260,12 +274,13 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
             _lastFaceBbox = feedback.face?.boundingBox;
             setState(() {
               _streamFeedback = feedback;
-              _statusText = feedback.message;
+              _statusText = resolveStreamStatusMessage(eval);
             });
 
             // Step 1: Capture a clean untinted still photo first so UIDAI &
             // SilentFace evaluate natural lighting before screen flash starts.
             if (!_processing &&
+                !eval.exposureSettling &&
                 _lastFaceBbox != null &&
                 (feedback.passiveReady ||
                     feedback.status == LivenessStreamStatus.passed)) {
@@ -390,14 +405,21 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       final avgBrightness = lighting['avg']!;
       final lightingDiff = lighting['diff']!;
 
-      if (avgBrightness < 80.0) {
+      if (avgBrightness < 65.0) {
         _handleFailedAttempt(
           'Too dark (${avgBrightness.toStringAsFixed(0)}/255). Move to a well-lit area.',
         );
         return;
       }
 
-      if (lightingDiff > 75.0) {
+      if (avgBrightness > 232.0) {
+        _handleFailedAttempt(
+          'Too bright / glare (${avgBrightness.toStringAsFixed(0)}/255). Angle slightly away from direct light.',
+        );
+        return;
+      }
+
+      if (lightingDiff > 115.0) {
         _handleFailedAttempt(
           'Lighting is too uneven. Avoid direct side/backlight.',
         );
@@ -489,6 +511,17 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       _handleFailedAttempt('Could not start light check stream. Try again.');
       return;
     }
+    await ScreenFlashBrightnessController.beginFlashEnvironment(
+      camera: _cam,
+      tuner: _lightingTuner,
+    );
+    if (!mounted || _phase != _Phase.capturing || !_isStreamActive) {
+      await ScreenFlashBrightnessController.endFlashEnvironment(
+        camera: _cam,
+        tuner: _lightingTuner,
+      );
+      return;
+    }
     _flashCoordinator?.start();
   }
 
@@ -504,6 +537,10 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       _statusText = 'Evaluating light reflection…';
     });
 
+    await ScreenFlashBrightnessController.endFlashEnvironment(
+      camera: _cam,
+      tuner: _lightingTuner,
+    );
     await _stopImageStream();
 
     if (pendingStill == null) {
@@ -511,7 +548,11 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       return;
     }
 
-    final failure = evaluateCombinedLiveness(pendingStill, flashResult);
+    final failure = evaluateCombinedLiveness(
+      pendingStill,
+      flashResult,
+      cameraEv: _lightingTuner.currentEv,
+    );
     if (failure != null) {
       _handleFailedAttempt(failure);
       return;
@@ -530,6 +571,10 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
   void _handleFailedAttempt(String message) {
     _flashCoordinator?.cancel();
+    ScreenFlashBrightnessController.endFlashEnvironment(
+      camera: _cam,
+      tuner: _lightingTuner,
+    );
     _pendingStillLiveness = null;
     _pendingBestDist = null;
     _needsFlashBboxRefresh = false;
@@ -580,6 +625,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       failed: _retriesLeft <= 0,
       activeFlash: _activeFlashColor,
     );
+    final isFlashing = _activeFlashColor != null;
     final scaffoldBg = _activeFlashColor?.screenColor ?? Colors.black;
 
     return Scaffold(
@@ -587,14 +633,21 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       appBar: AppBar(
         backgroundColor: scaffoldBg,
         foregroundColor: Colors.white,
-        title: const Text(
-          'Verify Face',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        leading: IconButton(
-          icon: const Icon(Icons.close_rounded),
-          onPressed: () => Navigator.of(context).pop(false),
-        ),
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        automaticallyImplyLeading: false,
+        title: isFlashing
+            ? const SizedBox.shrink()
+            : const Text(
+                'Verify Face',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+        leading: isFlashing
+            ? null
+            : IconButton(
+                icon: const Icon(Icons.close_rounded),
+                onPressed: () => Navigator.of(context).pop(false),
+              ),
       ),
       body: _phase == _Phase.initialising
           ? const Center(child: CircularProgressIndicator(color: Colors.white))
@@ -626,6 +679,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
 
   Widget _buildCameraBody(Color overlayColor) {
     final progress = _streamFeedback?.progress ?? 0.0;
+    final isFlashing = _activeFlashColor != null;
 
     return Column(
       children: [
@@ -649,133 +703,145 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
                 ),
               ),
 
-              // Status card with real-time passive detection hint
-              Positioned(
-                bottom: 24,
-                left: 24,
-                right: 24,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 12,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withAlpha(180),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: overlayColor.withAlpha(120),
-                      width: 1.5,
+              // Status card with real-time passive detection hint (hidden during flash)
+              if (!isFlashing)
+                Positioned(
+                  bottom: 24,
+                  left: 24,
+                  right: 24,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
                     ),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _statusText,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withAlpha(180),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: overlayColor.withAlpha(120),
+                        width: 1.5,
                       ),
-                      if (_phase == _Phase.capturing && progress > 0.0) ...[
-                        const SizedBox(height: 8),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: LinearProgressIndicator(
-                            value: progress,
-                            backgroundColor: Colors.white24,
-                            valueColor:
-                                AlwaysStoppedAnimation<Color>(overlayColor),
-                            minHeight: 4,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _statusText,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-
-              // Top guidance banner
-              Positioned(
-                top: 16,
-                left: 16,
-                right: 124,
-                child: LivenessGuidanceBanner(
-                  activeFlash: _activeFlashColor,
-                  title: 'Live Face Check',
-                  subtitle: 'Align in oval — checks light automatically',
-                ),
-              ),
-
-              // Retries indicator
-              Positioned(
-                top: 16,
-                right: 16,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withAlpha(160),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    'Retries: $_retriesLeft',
-                    style: TextStyle(
-                      color: _retriesLeft <= 1
-                          ? Colors.red.shade300
-                          : Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        // Optional Manual Trigger (still runs Screen-Flash + full anti-spoof)
-        Padding(
-          padding: const EdgeInsets.all(24),
-          child: _phase == _Phase.capturing
-              ? SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: (_processing ||
-                            _pendingStillLiveness != null ||
-                            (_flashCoordinator?.isActive ?? false))
-                        ? null
-                        : _manualCaptureAndVerify,
-                    icon: _processing
-                        ? const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
+                        if (_phase == _Phase.capturing && progress > 0.0) ...[
+                          const SizedBox(height: 8),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              backgroundColor: Colors.white24,
+                              valueColor:
+                                  AlwaysStoppedAnimation<Color>(overlayColor),
+                              minHeight: 4,
                             ),
-                          )
-                        : const Icon(Icons.face_rounded),
-                    label: Text(
-                      (_flashCoordinator?.isActive ?? false) ||
-                              _pendingStillLiveness != null
-                          ? 'Checking Light…'
-                          : (_processing ? 'Verifying…' : 'Scan Face Manually'),
+                          ),
+                        ],
+                      ],
                     ),
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      textStyle: const TextStyle(
-                        fontSize: 15,
+                  ),
+                ),
+
+              // Top guidance banner (hidden during flash)
+              if (!isFlashing)
+                Positioned(
+                  top: 16,
+                  left: 16,
+                  right: 124,
+                  child: LivenessGuidanceBanner(
+                    activeFlash: _activeFlashColor,
+                    title: 'Live Face Check',
+                    subtitle: 'Align in oval — checks light automatically',
+                  ),
+                ),
+
+              // Retries indicator (hidden during flash)
+              if (!isFlashing)
+                Positioned(
+                  top: 16,
+                  right: 16,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withAlpha(160),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      'Retries: $_retriesLeft',
+                      style: TextStyle(
+                        color: _retriesLeft <= 1
+                            ? Colors.red.shade300
+                            : Colors.white,
+                        fontSize: 13,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
-                )
-              : const SizedBox.shrink(),
+                ),
+            ],
+          ),
+        ),
+
+        // Optional Manual Trigger (kept hidden with layout preserved during flash)
+        SafeArea(
+          top: false,
+          child: Visibility(
+            visible: !isFlashing,
+            maintainSize: true,
+            maintainAnimation: true,
+            maintainState: true,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+              child: _phase == _Phase.capturing
+                  ? SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: (_processing ||
+                                _pendingStillLiveness != null ||
+                                (_flashCoordinator?.isActive ?? false))
+                            ? null
+                            : _manualCaptureAndVerify,
+                        icon: _processing
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.face_rounded),
+                        label: Text(
+                          (_flashCoordinator?.isActive ?? false) ||
+                                  _pendingStillLiveness != null
+                              ? 'Checking Light…'
+                              : (_processing ? 'Verifying…' : 'Scan Face Manually'),
+                        ),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          textStyle: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
         ),
       ],
     );

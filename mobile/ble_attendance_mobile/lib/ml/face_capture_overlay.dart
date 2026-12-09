@@ -3,8 +3,149 @@ import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 
+import 'camera_lighting_tuner.dart';
 import 'liveness_detector.dart';
+
+/// Temporarily maximizes window brightness and locks camera auto-exposure
+/// during the Stage 2 Red/Cyan reflection check, then restores both.
+class ScreenFlashBrightnessController {
+  static const MethodChannel _channel = MethodChannel(
+    'ble_attendance_mobile/screen_brightness',
+  );
+
+  /// Boosts app window brightness to 100% and locks camera AE via [tuner] (or
+  /// directly on [camera]) so exposure stays fixed across Red and Cyan phases.
+  static Future<void> beginFlashEnvironment({
+    CameraController? camera,
+    CameraLightingTuner? tuner,
+  }) async {
+    await boostToMax();
+    if (tuner != null) {
+      await tuner.lockExposureForFlash();
+    } else if (camera != null && camera.value.isInitialized) {
+      try {
+        await camera.setExposureMode(ExposureMode.locked);
+      } catch (_) {}
+    }
+  }
+
+  /// Restores user window brightness and returns camera AE to auto mode.
+  static Future<void> endFlashEnvironment({
+    CameraController? camera,
+    CameraLightingTuner? tuner,
+  }) async {
+    await restore();
+    if (tuner != null) {
+      await tuner.unlockExposureAfterFlash();
+    } else if (camera != null && camera.value.isInitialized) {
+      try {
+        await camera.setExposureMode(ExposureMode.auto);
+      } catch (_) {}
+    }
+  }
+
+  /// Requests native max window brightness without requiring system settings permission.
+  static Future<void> boostToMax() async {
+    try {
+      await _channel.invokeMethod<void>('boostMax');
+    } on MissingPluginException {
+      // Safe no-op in widget/unit tests and unsupported platforms.
+    } catch (_) {}
+  }
+
+  /// Restores the window brightness saved before [boostToMax].
+  static Future<void> restore() async {
+    try {
+      await _channel.invokeMethod<void>('restore');
+    } on MissingPluginException {
+      // Safe no-op in widget/unit tests and unsupported platforms.
+    } catch (_) {}
+  }
+}
+
+/// Combined result of one live stream frame: ML Kit detection, face-aware
+/// luminance diagnostics, and auto-exposure tuning status.
+class StreamFrameEvaluation {
+  const StreamFrameEvaluation({
+    required this.feedback,
+    required this.luminanceMetrics,
+    required this.exposureSettling,
+  });
+
+  final LivenessStreamFeedback feedback;
+  final FaceLuminanceMetrics luminanceMetrics;
+  final bool exposureSettling;
+}
+
+/// Runs ML Kit face detection, face-region luminance sampling, closed-loop
+/// camera AE/AF tuning, and liveness stream gating in a single shared pass.
+Future<StreamFrameEvaluation?> evaluateStreamFrameWithTuning({
+  required CameraImage image,
+  required CameraController controller,
+  required FaceDetector faceDetector,
+  required LivenessDetector livenessDetector,
+  required CameraLightingTuner lightingTuner,
+}) async {
+  final inputImage = LivenessDetector.inputImageFromCameraImage(
+    image: image,
+    camera: controller.description,
+  );
+  if (inputImage == null) return null;
+
+  final faces = await faceDetector.processImage(inputImage);
+  final sensorOrientation = controller.description.sensorOrientation;
+  final normalizedRot = ((sensorOrientation % 360) + 360) % 360;
+  final swapAxes = normalizedRot == 90 || normalizedRot == 270;
+  final uprightW = swapAxes ? image.height : image.width;
+  final uprightH = swapAxes ? image.width : image.height;
+  final singleBbox = faces.length == 1 ? faces.first.boundingBox : null;
+
+  final metrics = LivenessDetector.analyzeStreamLuminance(
+    image,
+    uprightBbox: singleBbox,
+    sensorOrientation: sensorOrientation,
+  );
+
+  final tuningTriggered = await lightingTuner.tuneFromFrame(
+    metrics,
+    uprightBbox: singleBbox,
+    uprightW: uprightW,
+    uprightH: uprightH,
+  );
+
+  final feedback = livenessDetector.processStreamFrame(
+    faces: faces,
+    imageWidth: image.width,
+    imageHeight: image.height,
+    luminance: metrics.frameLuma,
+    faceLuminance: metrics.hasFace ? metrics.faceLuma : null,
+  );
+
+  return StreamFrameEvaluation(
+    feedback: feedback,
+    luminanceMetrics: metrics,
+    exposureSettling: tuningTriggered || lightingTuner.isSettling,
+  );
+}
+
+/// Resolves the user-facing stream status message, surfacing active camera
+/// lighting calibration instead of premature failure hints while EV settles.
+String resolveStreamStatusMessage(StreamFrameEvaluation eval) {
+  final feedback = eval.feedback;
+  if (eval.exposureSettling &&
+      (feedback.status == LivenessStreamStatus.tooBright ||
+          feedback.status == LivenessStreamStatus.tooDark ||
+          feedback.passiveReady ||
+          feedback.status == LivenessStreamStatus.passed)) {
+    return eval.luminanceMetrics.isHighLight
+        ? 'Adjusting camera for bright light…'
+        : 'Adjusting camera lighting…';
+  }
+  return feedback.message;
+}
 
 /// Resolves oval guide border color consistently across face registration and
 /// attendance verification screens.
@@ -43,16 +184,16 @@ Color resolveLivenessOverlayColor(
   }
 }
 
-/// Coordinates the 2-phase (~1.7s) randomized Red-Orange/Cyan screen-flash
+/// Coordinates the 2-phase randomized Red-Orange/Cyan screen-flash
 /// reflection sequence over an active [CameraController] image stream.
 class ScreenFlashCoordinator {
   ScreenFlashCoordinator({
     required this.onPhaseColorChanged,
     required this.onCompleted,
-    this.warmupMs = 450,
+    this.warmupMs = 380,
     this.minPhaseMs = 850,
-    this.maxPhaseMs = 1200,
-    this.targetSamplesPerPhase = 3,
+    this.maxPhaseMs = 1400,
+    this.targetSamplesPerPhase = 5,
   });
 
   final void Function(FlashColor? color, int phaseIndex, int totalPhases)
@@ -175,12 +316,16 @@ class ScreenFlashCoordinator {
 /// Enforces passive/neural anti-spoofing together with active Red-Orange/Cyan
 /// screen reflection so blinking videos or printed photos cannot bypass check.
 ///
+/// Combines EV-based sunlight awareness (`cameraEv <= -0.75`) with bright-indoor
+/// positive reflection calibration and strong dual-neural verification.
+///
 /// Returns `null` when checks pass, or a user-facing failure reason with brief
 /// diagnostics.
 String? evaluateCombinedLiveness(
   LivenessResult stillLiveness,
-  ScreenFlashResult? flashResult,
-) {
+  ScreenFlashResult? flashResult, {
+  double cameraEv = 0.0,
+}) {
   final uStr = stillLiveness.liveScore.toStringAsFixed(2);
   final sfStr = stillLiveness.nnLiveScore != null
       ? ', sf=${stillLiveness.nnLiveScore!.toStringAsFixed(2)}'
@@ -195,15 +340,29 @@ String? evaluateCombinedLiveness(
     return 'Light reflection check incomplete — keep steady in the oval.';
   }
 
-  final dfStr = flashResult.deltaRB.toStringAsFixed(1);
+  final dfStr = flashResult.deltaRB.toStringAsFixed(2);
+  final lumaStr = flashResult.avgLuma.toStringAsFixed(0);
+  final evStr = '${cameraEv >= 0 ? '+' : ''}${cameraEv.toStringAsFixed(2)}';
 
   if (flashResult.oppositeShift) {
-    return 'Screen replay detected (df=$dfStr, u=$uStr$sfStr). Avoid screen playback.';
+    return 'Screen replay detected (df=$dfStr, luma=$lumaStr, ev=$evStr, u=$uStr$sfStr). Avoid screen playback.';
   }
 
-  if (flashResult.brightAmbient) {
-    if (stillLiveness.uidaiAttempted && stillLiveness.liveScore < 0.95) {
+  // Outdoor sunlight can either saturate luma (>= 190) OR force CameraLightingTuner
+  // to pull EV significantly negative (<= -0.75 EV), lowering luma while ambient
+  // sunlight still drowns out the phone screen flash.
+  final isHighAmbientSunlight = flashResult.brightAmbient || cameraEv <= -0.75;
+  if (isHighAmbientSunlight) {
+    if (flashResult.deltaRB < -0.35) {
+      return 'Unclear light reflection in glare (df=$dfStr, ev=$evStr, u=$uStr). Move slightly into shade and retry.';
+    }
+    if (stillLiveness.uidaiAttempted && stillLiveness.liveScore < 0.94) {
       return 'Unclear liveness in bright glare (u=$uStr). Move slightly into shade and retry.';
+    }
+    if (stillLiveness.nnLiveScore != null &&
+        stillLiveness.nnLiveScore! < 0.45 &&
+        stillLiveness.spoofReplayScore >= 0.40) {
+      return 'Unclear liveness in bright glare (u=$uStr$sfStr). Move slightly into shade and retry.';
     }
     return null;
   }
@@ -212,9 +371,25 @@ String? evaluateCombinedLiveness(
     return null;
   }
 
-  // In bright overhead indoor rooms or with dimmed phone brightness, screen
-  // reflection may sit near 0 noise floor (-0.4 .. +0.45). Allow pass only if
-  // BOTH neural anti-spoof models independently confirm live with high margin.
+  // In high-intensity tubelight rooms where camera AE keeps avgLuma 155..189
+  // around EV ~ 0 while dampening deltaRB, accept positive multi-zone shifts
+  // when both neural anti-spoofing models independently agree live.
+  final brightIndoorPositive =
+      flashResult.avgLuma >= 155.0 &&
+      flashResult.deltaRB >= 0.25 &&
+      flashResult.positiveZones >= 1 &&
+      stillLiveness.uidaiAttempted &&
+      stillLiveness.liveScore >= 0.94 &&
+      (stillLiveness.nnLiveScore == null ||
+          (stillLiveness.nnLiveScore! >= 0.55 &&
+              stillLiveness.spoofReplayScore < 0.25));
+
+  if (brightIndoorPositive) {
+    return null;
+  }
+
+  // Fallback near noise floor (-0.4 .. +0.45) when both neural models confirm
+  // live with high margin.
   final dualNeuralStrong =
       flashResult.deltaRB >= -0.4 &&
       stillLiveness.uidaiAttempted &&
@@ -227,8 +402,8 @@ String? evaluateCombinedLiveness(
     return null;
   }
 
-  return 'No live light reflection detected (df=$dfStr, u=$uStr$sfStr). '
-      'Raise screen brightness slightly and retry.';
+  return 'No live light reflection detected (df=$dfStr, luma=$lumaStr, ev=$evStr, z=${flashResult.positiveZones}/3, u=$uStr$sfStr). '
+      'Hold steady and retry.';
 }
 
 /// Top guidance banner used on both registration and verification screens.
@@ -300,7 +475,7 @@ class LivenessGuidanceBanner extends StatelessWidget {
   }
 }
 
-/// Draws the face alignment oval, progress arc, and optional bright outer
+/// Draws the face alignment oval, progress arc, and full-screen bright
 /// illumination surround during active screen-flash verification.
 class FaceOvalOverlayPainter extends CustomPainter {
   FaceOvalOverlayPainter({
@@ -316,15 +491,16 @@ class FaceOvalOverlayPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
+    final isFlashing = activeFlash != null;
     final ovalRect = Rect.fromCenter(
       center: Offset(size.width / 2, size.height * 0.42),
-      width: size.width * 0.65,
-      height: size.height * 0.52,
+      width: size.width * (isFlashing ? 0.44 : 0.54),
+      height: size.height * (isFlashing ? 0.35 : 0.43),
     );
 
     final bgPaint = Paint()
-      ..color = activeFlash != null
-          ? activeFlash!.screenColor.withAlpha(242)
+      ..color = isFlashing
+          ? activeFlash!.screenColor
           : Colors.black.withAlpha(130);
     final ovalPath = Path()..addOval(ovalRect);
     final bgPath = Path()
@@ -333,18 +509,18 @@ class FaceOvalOverlayPainter extends CustomPainter {
     bgPath.fillType = PathFillType.evenOdd;
     canvas.drawPath(bgPath, bgPaint);
 
-    // Subtle colored wash over the oval interior boosts diffuse light cast
-    // while keeping the live preview clearly visible.
-    if (activeFlash != null) {
+    // Strong colored wash over the oval interior boosts diffuse light output
+    // during Stage 2 while keeping the silhouette faintly visible.
+    if (isFlashing) {
       final washPaint = Paint()
-        ..color = activeFlash!.screenColor.withAlpha(48);
+        ..color = activeFlash!.screenColor.withAlpha(155);
       canvas.drawOval(ovalRect, washPaint);
     }
 
     final borderPaint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = activeFlash != null ? 5.0 : 3.5;
+      ..strokeWidth = isFlashing ? 5.0 : 3.5;
     canvas.drawOval(ovalRect, borderPaint);
 
     if (progress > 0.0 && progress < 1.0) {
@@ -364,4 +540,52 @@ class FaceOvalOverlayPainter extends CustomPainter {
       old.color != color ||
       old.progress != progress ||
       old.activeFlash != activeFlash;
+}
+
+/// Compact diagnostic chip displaying live camera auto-tuning & luminance metrics.
+class LightingTelemetryChip extends StatelessWidget {
+  const LightingTelemetryChip({
+    super.key,
+    required this.metrics,
+    required this.evOffset,
+    required this.supportsEv,
+    required this.hasUidai,
+  });
+
+  final FaceLuminanceMetrics? metrics;
+  final double evOffset;
+  final bool supportsEv;
+  final bool hasUidai;
+
+  @override
+  Widget build(BuildContext context) {
+    final lumaStr =
+        metrics != null ? metrics!.faceLuma.toStringAsFixed(0) : '--';
+    final frameStr =
+        metrics != null ? metrics!.frameLuma.toStringAsFixed(0) : '--';
+    final clipPct = metrics != null
+        ? '${(metrics!.highlightClipRatio * 100).toStringAsFixed(0)}%'
+        : '--';
+    final evStr = supportsEv
+        ? '${evOffset >= 0 ? '+' : ''}${evOffset.toStringAsFixed(2)} EV'
+        : 'EV n/a';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: Colors.black.withAlpha(175),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white24),
+      ),
+      child: Text(
+        'Face: $lumaStr  •  Frame: $frameStr  •  Clip: $clipPct  •  $evStr  •  ${hasUidai ? 'UIDAI+SF' : 'Blink+SF'}',
+        textAlign: TextAlign.center,
+        style: const TextStyle(
+          color: Colors.white70,
+          fontSize: 10.5,
+          fontFeatures: [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
 }

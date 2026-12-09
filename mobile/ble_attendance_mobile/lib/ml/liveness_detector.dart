@@ -9,6 +9,8 @@ import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
+import 'camera_lighting_tuner.dart';
+
 /// Status states for real-time passive stream liveness detection.
 enum LivenessStreamStatus {
   initialising,
@@ -109,7 +111,7 @@ class LivenessResult {
 /// Primary check: UIDAI's `faceliveness_v5.0.0` TFLite model on the **full
 /// camera frame** resized to 224×224 (RGB/255). The model emits a spoof logit;
 /// `sigmoid(logit) < 0.10` is live, and the detected face should occupy
-/// roughly 5%–15% of the frame.
+/// roughly 5%–17.5% of the frame.
 ///
 /// Fallbacks:
 /// 1. Environmental luminance check (low light / glare).
@@ -123,7 +125,7 @@ class LivenessDetector {
   static const double uidaiSpoofThreshold = 0.10;
   static const int uidaiInputSize = 224;
   static const double uidaiMinFaceArea = 5.0;
-  static const double uidaiMaxFaceArea = 15.0;
+  static const double uidaiMaxFaceArea = 17.5;
 
   final double liveThreshold;
 
@@ -150,28 +152,37 @@ class LivenessDetector {
   Future<void> init() async {
     resetStreamState();
     passiveEnabled = true;
-    try {
-      _uidaiInterpreter = await Interpreter.fromAsset(_uidaiAsset);
-      debugPrint('[LivenessDetector] Loaded UIDAI passive liveness model');
-    } catch (e) {
-      debugPrint(
-        '[LivenessDetector] Could not load UIDAI liveness model: $e '
-        '(blink fallback active)',
-      );
-      _uidaiInterpreter = null;
-    }
-
-    try {
-      _interpreter = await Interpreter.fromAsset('assets/silentface.tflite');
-      debugPrint(
+    final loaded = await Future.wait([
+      _loadInterpreter(
+        _uidaiAsset,
+        '[LivenessDetector] Loaded UIDAI passive liveness model',
+        'Could not load UIDAI liveness model',
+        'blink fallback active',
+      ),
+      _loadInterpreter(
+        'assets/silentface.tflite',
         '[LivenessDetector] Loaded silentface.tflite fallback model',
-      );
+        'Could not load silentface.tflite',
+        'using multi-signal fallback',
+      ),
+    ]);
+    _uidaiInterpreter = loaded[0];
+    _interpreter = loaded[1];
+  }
+
+  Future<Interpreter?> _loadInterpreter(
+    String assetPath,
+    String successLog,
+    String failureSubject,
+    String fallbackNote,
+  ) async {
+    try {
+      final interpreter = await Interpreter.fromAsset(assetPath);
+      debugPrint(successLog);
+      return interpreter;
     } catch (e) {
-      debugPrint(
-        '[LivenessDetector] Could not load silentface.tflite: $e '
-        '(using multi-signal fallback)',
-      );
-      _interpreter = null;
+      debugPrint('[LivenessDetector] $failureSubject: $e ($fallbackNote)');
+      return null;
     }
   }
 
@@ -198,11 +209,16 @@ class LivenessDetector {
 
   /// Process a single frame from the camera stream using detected [faces]
   /// and the camera frame dimensions.
+  ///
+  /// When [faceLuminance] is provided (sampled inside the detected face box),
+  /// it takes precedence over full-frame [luminance] so bright windows behind
+  /// the student do not falsely trigger `tooBright`.
   LivenessStreamFeedback processStreamFrame({
     required List<Face> faces,
     required int imageWidth,
     required int imageHeight,
     double? luminance,
+    double? faceLuminance,
   }) {
     // Check if intermediate blink state has timed out (e.g. user walked away)
     if (_blinkState > 0 && _lastStateChange != null) {
@@ -215,8 +231,9 @@ class LivenessDetector {
     }
 
     // 1. Environmental Luminance Gate
-    if (luminance != null) {
-      if (luminance < 40.0) {
+    final effectiveLuminance = faceLuminance ?? luminance;
+    if (effectiveLuminance != null) {
+      if (effectiveLuminance < 40.0) {
         _blinkState = 0;
         _passiveReadyFrames = 0;
         return const LivenessStreamFeedback(
@@ -226,7 +243,7 @@ class LivenessDetector {
           isLive: false,
         );
       }
-      if (luminance > 230.0) {
+      if (effectiveLuminance > 230.0) {
         _blinkState = 0;
         _passiveReadyFrames = 0;
         return const LivenessStreamFeedback(
@@ -565,21 +582,188 @@ class LivenessDetector {
     }
   }
 
-  /// Fast luminance estimation directly from the camera frame Y-plane.
+  /// Fast luminance estimation directly from the camera frame.
   static double calculateLuminance(CameraImage image) {
-    if (image.planes.isEmpty) return 128.0;
-    final yPlane = image.planes[0].bytes;
-    if (yPlane.isEmpty) return 128.0;
+    return analyzeStreamLuminance(image).frameLuma;
+  }
 
-    int sum = 0;
-    int count = 0;
-    // Subsample every 16th byte for fast O(1) execution (~50 microseconds)
-    const step = 16;
-    for (int i = 0; i < yPlane.length; i += step) {
-      sum += yPlane[i];
-      count++;
+  /// Samples full-frame and optional face-region luminance + highlight clipping
+  /// from a live [CameraImage] so auto-exposure can target the face specifically.
+  static FaceLuminanceMetrics analyzeStreamLuminance(
+    CameraImage image, {
+    Rect? uprightBbox,
+    int sensorOrientation = 0,
+  }) {
+    final planes = image.planes
+        .map(
+          (p) => RawImagePlane(
+            bytes: p.bytes,
+            bytesPerRow: p.bytesPerRow,
+            bytesPerPixel: p.bytesPerPixel,
+          ),
+        )
+        .toList();
+    return analyzeStreamLuminanceFromPlanes(
+      planes: planes,
+      imageWidth: image.width,
+      imageHeight: image.height,
+      isBgra: image.format.group == ImageFormatGroup.bgra8888,
+      uprightBbox: uprightBbox,
+      sensorOrientation: sensorOrientation,
+    );
+  }
+
+  /// Plane-level luminance & clipping sampler (testable without hardware).
+  static FaceLuminanceMetrics analyzeStreamLuminanceFromPlanes({
+    required List<RawImagePlane> planes,
+    required int imageWidth,
+    required int imageHeight,
+    required bool isBgra,
+    Rect? uprightBbox,
+    int sensorOrientation = 0,
+  }) {
+    if (planes.isEmpty || imageWidth <= 0 || imageHeight <= 0) {
+      return const FaceLuminanceMetrics(
+        frameLuma: 128.0,
+        faceLuma: 128.0,
+        highlightClipRatio: 0.0,
+        shadowRatio: 0.0,
+        hasFace: false,
+      );
     }
-    return count > 0 ? sum / count : 128.0;
+
+    final p0 = planes[0];
+    if (p0.bytes.isEmpty) {
+      return const FaceLuminanceMetrics(
+        frameLuma: 128.0,
+        faceLuma: 128.0,
+        highlightClipRatio: 0.0,
+        shadowRatio: 0.0,
+        hasFace: false,
+      );
+    }
+
+    double frameSum = 0.0;
+    int frameCount = 0;
+    int frameClip = 0;
+    int frameShadow = 0;
+
+    if (isBgra) {
+      final bpp = p0.bytesPerPixel ?? 4;
+      final stepBytes = bpp * 16;
+      for (int i = 0; i + 2 < p0.bytes.length; i += stepBytes) {
+        final b = p0.bytes[i].toDouble();
+        final g = p0.bytes[i + 1].toDouble();
+        final r = p0.bytes[i + 2].toDouble();
+        final luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        frameSum += luma;
+        if (luma >= 238.0) frameClip++;
+        if (luma <= 40.0) frameShadow++;
+        frameCount++;
+      }
+    } else {
+      final yLimit = min(p0.bytes.length, imageHeight * p0.bytesPerRow);
+      const step = 16;
+      for (int i = 0; i < yLimit; i += step) {
+        final luma = p0.bytes[i].toDouble();
+        frameSum += luma;
+        if (luma >= 238.0) frameClip++;
+        if (luma <= 40.0) frameShadow++;
+        frameCount++;
+      }
+    }
+
+    final frameLuma = frameCount > 0 ? frameSum / frameCount : 128.0;
+    final frameClipRatio = frameCount > 0 ? frameClip / frameCount : 0.0;
+    final frameShadowRatio = frameCount > 0 ? frameShadow / frameCount : 0.0;
+
+    if (uprightBbox == null ||
+        uprightBbox.width < 20 ||
+        uprightBbox.height < 20) {
+      return FaceLuminanceMetrics(
+        frameLuma: frameLuma,
+        faceLuma: frameLuma,
+        highlightClipRatio: frameClipRatio,
+        shadowRatio: frameShadowRatio,
+        hasFace: false,
+      );
+    }
+
+    final normalizedRot = ((sensorOrientation % 360) + 360) % 360;
+    final swapAxes = normalizedRot == 90 || normalizedRot == 270;
+    final uprightW = swapAxes ? imageHeight : imageWidth;
+    final uprightH = swapAxes ? imageWidth : imageHeight;
+
+    const grid = 12;
+    double faceSum = 0.0;
+    int faceCount = 0;
+    int faceClip = 0;
+    int faceShadow = 0;
+
+    for (int gy = 0; gy < grid; gy++) {
+      final fy = 0.10 + 0.80 * ((gy + 0.5) / grid);
+      final uy = (uprightBbox.top + fy * uprightBbox.height).round().clamp(
+        0,
+        uprightH - 1,
+      );
+      for (int gx = 0; gx < grid; gx++) {
+        final fx = 0.15 + 0.70 * ((gx + 0.5) / grid);
+        final ux = (uprightBbox.left + fx * uprightBbox.width).round().clamp(
+          0,
+          uprightW - 1,
+        );
+
+        final (rx, ry) = ScreenFlashAnalyzer.mapUprightToRawSensor(
+          ux: ux,
+          uy: uy,
+          imageWidth: imageWidth,
+          imageHeight: imageHeight,
+          sensorRot: normalizedRot,
+        );
+
+        final double? luma;
+        if (isBgra) {
+          final bpp = p0.bytesPerPixel ?? 4;
+          final idx = ry * p0.bytesPerRow + rx * bpp;
+          if (idx + 2 >= p0.bytes.length) {
+            luma = null;
+          } else {
+            final b = p0.bytes[idx].toDouble();
+            final g = p0.bytes[idx + 1].toDouble();
+            final r = p0.bytes[idx + 2].toDouble();
+            luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          }
+        } else {
+          final idx = ry * p0.bytesPerRow + rx * (p0.bytesPerPixel ?? 1);
+          luma = idx < p0.bytes.length ? p0.bytes[idx].toDouble() : null;
+        }
+
+        if (luma != null) {
+          faceSum += luma;
+          if (luma >= 238.0) faceClip++;
+          if (luma <= 40.0) faceShadow++;
+          faceCount++;
+        }
+      }
+    }
+
+    if (faceCount == 0) {
+      return FaceLuminanceMetrics(
+        frameLuma: frameLuma,
+        faceLuma: frameLuma,
+        highlightClipRatio: frameClipRatio,
+        shadowRatio: frameShadowRatio,
+        hasFace: false,
+      );
+    }
+
+    return FaceLuminanceMetrics(
+      frameLuma: frameLuma,
+      faceLuma: faceSum / faceCount,
+      highlightClipRatio: faceClip / faceCount,
+      shadowRatio: faceShadow / faceCount,
+      hasFace: true,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -606,13 +790,27 @@ class LivenessDetector {
     final faceArea = bboxW * bboxH;
     final areaRatio = frameArea > 0 ? (faceArea / frameArea) * 100.0 : 0.0;
 
-    final uidaiScore = _runUidaiLiveness(fullImage);
+    final faceStats = computeFaceLuminanceStats(
+      fullImage,
+      bboxX: bboxX,
+      bboxY: bboxY,
+      bboxW: bboxW,
+      bboxH: bboxH,
+    );
+    final toneGamma = computeToneMappingGamma(
+      avgFaceLuma: faceStats.$1,
+      highlightRatio: faceStats.$2,
+      shadowRatio: faceStats.$3,
+    );
+
+    final uidaiScore = _runUidaiLiveness(fullImage, toneGamma: toneGamma);
     final nnScores = _runSilentFace(
       fullImage,
       bboxX: bboxX,
       bboxY: bboxY,
       bboxW: bboxW,
       bboxH: bboxH,
+      toneGamma: toneGamma,
     );
     final nnPrintScore = nnScores?.$1;
     final nnLiveScore = nnScores?.$2;
@@ -770,6 +968,83 @@ class LivenessDetector {
     );
   }
 
+  /// Samples `(avgLuma, highlightRatio, shadowRatio)` inside the face box of a
+  /// decoded still image so neural liveness models only tone-map extreme scenes.
+  static (double, double, double) computeFaceLuminanceStats(
+    img.Image fullImage, {
+    required int bboxX,
+    required int bboxY,
+    required int bboxW,
+    required int bboxH,
+  }) {
+    if (fullImage.width <= 0 || fullImage.height <= 0 || bboxW <= 0 || bboxH <= 0) {
+      return (128.0, 0.0, 0.0);
+    }
+    final x0 = bboxX.clamp(0, fullImage.width - 1);
+    final y0 = bboxY.clamp(0, fullImage.height - 1);
+    final x1 = (bboxX + bboxW).clamp(x0 + 1, fullImage.width);
+    final y1 = (bboxY + bboxH).clamp(y0 + 1, fullImage.height);
+    final step = max(1, min(x1 - x0, y1 - y0) ~/ 24);
+
+    double sum = 0.0;
+    int count = 0;
+    int highlights = 0;
+    int shadows = 0;
+    for (int y = y0; y < y1; y += step) {
+      for (int x = x0; x < x1; x += step) {
+        final p = fullImage.getPixel(x, y);
+        final lum = 0.299 * p.r.toDouble() +
+            0.587 * p.g.toDouble() +
+            0.114 * p.b.toDouble();
+        sum += lum;
+        if (lum >= 220.0) highlights++;
+        if (lum <= 45.0) shadows++;
+        count++;
+      }
+    }
+    if (count == 0) return (128.0, 0.0, 0.0);
+    return (sum / count, highlights / count, shadows / count);
+  }
+
+  /// Returns an adaptive gamma exponent for extreme sunlight/shadow scenes, or
+  /// `null` when lighting is already in normal dynamic range.
+  static double? computeToneMappingGamma({
+    required double avgFaceLuma,
+    required double highlightRatio,
+    double shadowRatio = 0.0,
+  }) {
+    if (avgFaceLuma >= 70.0 &&
+        avgFaceLuma <= 165.0 &&
+        highlightRatio < 0.12 &&
+        shadowRatio < 0.25) {
+      return null;
+    }
+    final avgNorm = (avgFaceLuma / 255.0).clamp(0.18, 0.88);
+    return (log(0.48) / log(avgNorm)).clamp(0.72, 1.60);
+  }
+
+  /// Applies hue-preserving highlight rolloff and gamma adjustment to one RGB
+  /// pixel while keeping sharp high-frequency texture intact for anti-spoofing.
+  static (double, double, double) toneMapRgbPixel(
+    double r,
+    double g,
+    double b,
+    double gamma,
+  ) {
+    final oldY = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (oldY < 0.5) return (r, g, b);
+    final compressedY = oldY <= 190.0
+        ? oldY
+        : 190.0 + (oldY - 190.0) / (1.0 + (oldY - 190.0) / 100.0);
+    final gammaY = 255.0 * pow((compressedY / 255.0).clamp(0.0, 1.0), gamma);
+    final scale = (gammaY / oldY).clamp(0.45, 2.0);
+    return (
+      (r * scale).clamp(0.0, 255.0),
+      (g * scale).clamp(0.0, 255.0),
+      (b * scale).clamp(0.0, 255.0),
+    );
+  }
+
   /// Runs SilentFace (`silentface.tflite`) on an 80x80 expanded face crop and
   /// returns `(printProb, liveProb, replayProb)`, normalized via softmax if the
   /// raw model output is unnormalized logits.
@@ -782,6 +1057,7 @@ class LivenessDetector {
     required int bboxY,
     required int bboxW,
     required int bboxH,
+    double? toneGamma,
   }) {
     final interpreter = _interpreter;
     if (interpreter == null) return null;
@@ -810,9 +1086,12 @@ class LivenessDetector {
       for (int row = 0; row < 80; row++) {
         for (int col = 0; col < 80; col++) {
           final p = nnResized.getPixel(col, row);
-          final r = p.r.toDouble();
-          final g = p.g.toDouble();
-          final b = p.b.toDouble();
+          var r = p.r.toDouble();
+          var g = p.g.toDouble();
+          var b = p.b.toDouble();
+          if (toneGamma != null) {
+            (r, g, b) = toneMapRgbPixel(r, g, b, toneGamma);
+          }
 
           final base = row * 80 + col;
           input[0 * 80 * 80 + base] = b; // B
@@ -848,7 +1127,7 @@ class LivenessDetector {
 
   /// Runs the UIDAI 224x224 full-frame passive model and returns the spoof
   /// probability (sigmoid of the raw logit), or null if inference fails.
-  double? _runUidaiLiveness(img.Image fullImage) {
+  double? _runUidaiLiveness(img.Image fullImage, {double? toneGamma}) {
     final interpreter = _uidaiInterpreter;
     if (interpreter == null) return null;
 
@@ -865,9 +1144,15 @@ class LivenessDetector {
       for (var y = 0; y < uidaiInputSize; y++) {
         for (var x = 0; x < uidaiInputSize; x++) {
           final pixel = resized.getPixel(x, y);
-          input[index++] = pixel.r.toDouble() / 255.0;
-          input[index++] = pixel.g.toDouble() / 255.0;
-          input[index++] = pixel.b.toDouble() / 255.0;
+          var r = pixel.r.toDouble();
+          var g = pixel.g.toDouble();
+          var b = pixel.b.toDouble();
+          if (toneGamma != null) {
+            (r, g, b) = toneMapRgbPixel(r, g, b, toneGamma);
+          }
+          input[index++] = r / 255.0;
+          input[index++] = g / 255.0;
+          input[index++] = b / 255.0;
         }
       }
 
@@ -1009,12 +1294,11 @@ class LivenessDetector {
 enum FlashColor { red, blue }
 
 extension FlashColorUi on FlashColor {
-  /// Bright Red-Orange vs Cyan-Blue maximizes diffuse skin `(R - B)` contrast
-  /// while keeping perceived screen brightness closely matched so camera
-  /// auto-exposure stays stable.
+  /// High-output Red-Orange (`#FF4D00`, B=0) vs pure Cyan (`#00FFFF`, R=0)
+  /// maximizes skin `(R - B)` swing and overall display irradiance.
   Color get screenColor => this == FlashColor.red
-      ? const Color(0xFFFF3B1F)
-      : const Color(0xFF00E5FF);
+      ? const Color(0xFFFF4D00)
+      : const Color(0xFF00FFFF);
 
   String get label => this == FlashColor.red ? 'Red' : 'Cyan';
 }
@@ -1333,6 +1617,40 @@ class ScreenFlashAnalyzer {
     );
   }
 
+  /// Maps upright ML Kit pixel coordinates `(ux, uy)` back to raw sensor
+  /// coordinates `(rx, ry)` for [sensorRot] in `{0, 90, 180, 270}`.
+  static (int, int) mapUprightToRawSensor({
+    required int ux,
+    required int uy,
+    required int imageWidth,
+    required int imageHeight,
+    required int sensorRot,
+  }) {
+    switch (sensorRot) {
+      case 90:
+        return (
+          uy.clamp(0, imageWidth - 1),
+          (imageHeight - 1 - ux).clamp(0, imageHeight - 1),
+        );
+      case 180:
+        return (
+          (imageWidth - 1 - ux).clamp(0, imageWidth - 1),
+          (imageHeight - 1 - uy).clamp(0, imageHeight - 1),
+        );
+      case 270:
+        return (
+          (imageWidth - 1 - uy).clamp(0, imageWidth - 1),
+          ux.clamp(0, imageHeight - 1),
+        );
+      case 0:
+      default:
+        return (
+          ux.clamp(0, imageWidth - 1),
+          uy.clamp(0, imageHeight - 1),
+        );
+    }
+  }
+
   /// Returns `(meanR, meanG, meanB, meanLuma)` for a normalized box inside [bbox].
   static (double, double, double, double)? _sampleZone({
     required List<RawImagePlane> planes,
@@ -1359,27 +1677,13 @@ class ScreenFlashAnalyzer {
         final fx = fxMin + (fxMax - fxMin) * ((gx + 0.5) / grid);
         final ux = (bbox.left + fx * bbox.width).round().clamp(0, uprightW - 1);
 
-        late final int rx;
-        late final int ry;
-        switch (sensorRot) {
-          case 90:
-            rx = uy.clamp(0, imageWidth - 1);
-            ry = (imageHeight - 1 - ux).clamp(0, imageHeight - 1);
-            break;
-          case 180:
-            rx = (imageWidth - 1 - ux).clamp(0, imageWidth - 1);
-            ry = (imageHeight - 1 - uy).clamp(0, imageHeight - 1);
-            break;
-          case 270:
-            rx = (imageWidth - 1 - uy).clamp(0, imageWidth - 1);
-            ry = ux.clamp(0, imageHeight - 1);
-            break;
-          case 0:
-          default:
-            rx = ux.clamp(0, imageWidth - 1);
-            ry = uy.clamp(0, imageHeight - 1);
-            break;
-        }
+        final (rx, ry) = mapUprightToRawSensor(
+          ux: ux,
+          uy: uy,
+          imageWidth: imageWidth,
+          imageHeight: imageHeight,
+          sensorRot: sensorRot,
+        );
 
         final rgbY = _readPixelRgbY(
           planes: planes,
