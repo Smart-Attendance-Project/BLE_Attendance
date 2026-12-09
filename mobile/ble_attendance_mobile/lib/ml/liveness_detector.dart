@@ -781,13 +781,27 @@ class LivenessDetector {
     final faceArea = bboxW * bboxH;
     final areaRatio = frameArea > 0 ? (faceArea / frameArea) * 100.0 : 0.0;
 
-    final uidaiScore = _runUidaiLiveness(fullImage);
+    final faceStats = computeFaceLuminanceStats(
+      fullImage,
+      bboxX: bboxX,
+      bboxY: bboxY,
+      bboxW: bboxW,
+      bboxH: bboxH,
+    );
+    final toneGamma = computeToneMappingGamma(
+      avgFaceLuma: faceStats.$1,
+      highlightRatio: faceStats.$2,
+      shadowRatio: faceStats.$3,
+    );
+
+    final uidaiScore = _runUidaiLiveness(fullImage, toneGamma: toneGamma);
     final nnScores = _runSilentFace(
       fullImage,
       bboxX: bboxX,
       bboxY: bboxY,
       bboxW: bboxW,
       bboxH: bboxH,
+      toneGamma: toneGamma,
     );
     final nnPrintScore = nnScores?.$1;
     final nnLiveScore = nnScores?.$2;
@@ -945,6 +959,83 @@ class LivenessDetector {
     );
   }
 
+  /// Samples `(avgLuma, highlightRatio, shadowRatio)` inside the face box of a
+  /// decoded still image so neural liveness models only tone-map extreme scenes.
+  static (double, double, double) computeFaceLuminanceStats(
+    img.Image fullImage, {
+    required int bboxX,
+    required int bboxY,
+    required int bboxW,
+    required int bboxH,
+  }) {
+    if (fullImage.width <= 0 || fullImage.height <= 0 || bboxW <= 0 || bboxH <= 0) {
+      return (128.0, 0.0, 0.0);
+    }
+    final x0 = bboxX.clamp(0, fullImage.width - 1);
+    final y0 = bboxY.clamp(0, fullImage.height - 1);
+    final x1 = (bboxX + bboxW).clamp(x0 + 1, fullImage.width);
+    final y1 = (bboxY + bboxH).clamp(y0 + 1, fullImage.height);
+    final step = max(1, min(x1 - x0, y1 - y0) ~/ 24);
+
+    double sum = 0.0;
+    int count = 0;
+    int highlights = 0;
+    int shadows = 0;
+    for (int y = y0; y < y1; y += step) {
+      for (int x = x0; x < x1; x += step) {
+        final p = fullImage.getPixel(x, y);
+        final lum = 0.299 * p.r.toDouble() +
+            0.587 * p.g.toDouble() +
+            0.114 * p.b.toDouble();
+        sum += lum;
+        if (lum >= 220.0) highlights++;
+        if (lum <= 45.0) shadows++;
+        count++;
+      }
+    }
+    if (count == 0) return (128.0, 0.0, 0.0);
+    return (sum / count, highlights / count, shadows / count);
+  }
+
+  /// Returns an adaptive gamma exponent for extreme sunlight/shadow scenes, or
+  /// `null` when lighting is already in normal dynamic range.
+  static double? computeToneMappingGamma({
+    required double avgFaceLuma,
+    required double highlightRatio,
+    double shadowRatio = 0.0,
+  }) {
+    if (avgFaceLuma >= 70.0 &&
+        avgFaceLuma <= 165.0 &&
+        highlightRatio < 0.12 &&
+        shadowRatio < 0.25) {
+      return null;
+    }
+    final avgNorm = (avgFaceLuma / 255.0).clamp(0.18, 0.88);
+    return (log(0.48) / log(avgNorm)).clamp(0.72, 1.60);
+  }
+
+  /// Applies hue-preserving highlight rolloff and gamma adjustment to one RGB
+  /// pixel while keeping sharp high-frequency texture intact for anti-spoofing.
+  static (double, double, double) toneMapRgbPixel(
+    double r,
+    double g,
+    double b,
+    double gamma,
+  ) {
+    final oldY = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (oldY < 0.5) return (r, g, b);
+    final compressedY = oldY <= 190.0
+        ? oldY
+        : 190.0 + (oldY - 190.0) / (1.0 + (oldY - 190.0) / 100.0);
+    final gammaY = 255.0 * pow((compressedY / 255.0).clamp(0.0, 1.0), gamma);
+    final scale = (gammaY / oldY).clamp(0.45, 2.0);
+    return (
+      (r * scale).clamp(0.0, 255.0),
+      (g * scale).clamp(0.0, 255.0),
+      (b * scale).clamp(0.0, 255.0),
+    );
+  }
+
   /// Runs SilentFace (`silentface.tflite`) on an 80x80 expanded face crop and
   /// returns `(printProb, liveProb, replayProb)`, normalized via softmax if the
   /// raw model output is unnormalized logits.
@@ -957,6 +1048,7 @@ class LivenessDetector {
     required int bboxY,
     required int bboxW,
     required int bboxH,
+    double? toneGamma,
   }) {
     final interpreter = _interpreter;
     if (interpreter == null) return null;
@@ -985,9 +1077,12 @@ class LivenessDetector {
       for (int row = 0; row < 80; row++) {
         for (int col = 0; col < 80; col++) {
           final p = nnResized.getPixel(col, row);
-          final r = p.r.toDouble();
-          final g = p.g.toDouble();
-          final b = p.b.toDouble();
+          var r = p.r.toDouble();
+          var g = p.g.toDouble();
+          var b = p.b.toDouble();
+          if (toneGamma != null) {
+            (r, g, b) = toneMapRgbPixel(r, g, b, toneGamma);
+          }
 
           final base = row * 80 + col;
           input[0 * 80 * 80 + base] = b; // B
@@ -1023,7 +1118,7 @@ class LivenessDetector {
 
   /// Runs the UIDAI 224x224 full-frame passive model and returns the spoof
   /// probability (sigmoid of the raw logit), or null if inference fails.
-  double? _runUidaiLiveness(img.Image fullImage) {
+  double? _runUidaiLiveness(img.Image fullImage, {double? toneGamma}) {
     final interpreter = _uidaiInterpreter;
     if (interpreter == null) return null;
 
@@ -1040,9 +1135,15 @@ class LivenessDetector {
       for (var y = 0; y < uidaiInputSize; y++) {
         for (var x = 0; x < uidaiInputSize; x++) {
           final pixel = resized.getPixel(x, y);
-          input[index++] = pixel.r.toDouble() / 255.0;
-          input[index++] = pixel.g.toDouble() / 255.0;
-          input[index++] = pixel.b.toDouble() / 255.0;
+          var r = pixel.r.toDouble();
+          var g = pixel.g.toDouble();
+          var b = pixel.b.toDouble();
+          if (toneGamma != null) {
+            (r, g, b) = toneMapRgbPixel(r, g, b, toneGamma);
+          }
+          input[index++] = r / 255.0;
+          input[index++] = g / 255.0;
+          input[index++] = b / 255.0;
         }
       }
 

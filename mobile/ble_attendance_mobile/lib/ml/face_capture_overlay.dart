@@ -262,8 +262,9 @@ class ScreenFlashCoordinator {
 /// diagnostics.
 String? evaluateCombinedLiveness(
   LivenessResult stillLiveness,
-  ScreenFlashResult? flashResult,
-) {
+  ScreenFlashResult? flashResult, {
+  double cameraEv = 0.0,
+}) {
   final uStr = stillLiveness.liveScore.toStringAsFixed(2);
   final sfStr = stillLiveness.nnLiveScore != null
       ? ', sf=${stillLiveness.nnLiveScore!.toStringAsFixed(2)}'
@@ -284,9 +285,21 @@ String? evaluateCombinedLiveness(
     return 'Screen replay detected (df=$dfStr, u=$uStr$sfStr). Avoid screen playback.';
   }
 
-  if (flashResult.brightAmbient) {
-    if (stillLiveness.uidaiAttempted && stillLiveness.liveScore < 0.95) {
+  // Outdoor sunlight can either saturate luma (>= 190) OR force CameraLightingTuner
+  // to pull EV significantly negative (<= -0.75 EV), lowering luma while ambient
+  // sunlight still drowns out the 500-nit screen flash.
+  final isHighAmbientSunlight = flashResult.brightAmbient || cameraEv <= -0.75;
+  if (isHighAmbientSunlight) {
+    if (flashResult.deltaRB < -0.35) {
+      return 'Unclear light reflection in glare (df=$dfStr, u=$uStr). Move slightly into shade and retry.';
+    }
+    if (stillLiveness.uidaiAttempted && stillLiveness.liveScore < 0.94) {
       return 'Unclear liveness in bright glare (u=$uStr). Move slightly into shade and retry.';
+    }
+    if (stillLiveness.nnLiveScore != null &&
+        stillLiveness.nnLiveScore! < 0.45 &&
+        stillLiveness.spoofReplayScore >= 0.40) {
+      return 'Unclear liveness in bright glare (u=$uStr$sfStr). Move slightly into shade and retry.';
     }
     return null;
   }

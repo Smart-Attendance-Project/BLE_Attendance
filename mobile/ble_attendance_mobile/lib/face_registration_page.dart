@@ -456,7 +456,11 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
       return;
     }
 
-    final failure = evaluateCombinedLiveness(pendingStill, flashResult);
+    final failure = evaluateCombinedLiveness(
+      pendingStill,
+      flashResult,
+      cameraEv: _lightingTuner.currentEv,
+    );
     if (failure != null) {
       _resetToRetry(failure);
       return;

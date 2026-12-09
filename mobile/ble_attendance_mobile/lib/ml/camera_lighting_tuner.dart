@@ -51,13 +51,13 @@ class CameraLightingTuner {
   CameraLightingTuner({
     this.evCooldownMs = 450,
     this.meteringCooldownMs = 900,
-    this.maxSettleWaitMs = 1400,
+    this.maxSettleWaitMs = 1700,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
-  static const double targetLuma = 130.0;
-  static const double minSweetLuma = 102.0;
-  static const double maxSweetLuma = 158.0;
+  static const double targetLuma = 122.0;
+  static const double minSweetLuma = 100.0;
+  static const double maxSweetLuma = 152.0;
   static const double maxAcceptableClipRatio = 0.08;
 
   final int evCooldownMs;
@@ -174,12 +174,12 @@ class CameraLightingTuner {
     if (maxEv <= minEv) return currentEv;
 
     double delta = 0.0;
-    if (metrics.highlightClipRatio >= 0.16 || metrics.faceLuma > 200.0) {
-      // Strong glare / direct light: pull exposure down decisively.
-      delta = -0.60;
+    if (metrics.highlightClipRatio >= 0.15 || metrics.faceLuma > 192.0) {
+      // Strong sunlight / glare: pull exposure down decisively.
+      delta = -0.75;
     } else if (metrics.highlightClipRatio >= maxAcceptableClipRatio ||
         metrics.faceLuma > maxSweetLuma) {
-      final excess = ((metrics.faceLuma - targetLuma) / 80.0).clamp(0.25, 0.50);
+      final excess = ((metrics.faceLuma - targetLuma) / 75.0).clamp(0.25, 0.55);
       delta = -excess;
     } else if (metrics.faceLuma < 75.0) {
       // Strong backlight or dim room: lift exposure decisively.

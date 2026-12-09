@@ -709,5 +709,117 @@ void main() {
       final after = FaceRecognizer.analyzeFaceLighting(processed);
       expect(after['diff']!, lessThan(before['diff']!));
     });
+
+    test('FaceRecognizer.preprocessFace neutralizes warm sunlight hue cast and compresses highlights', () {
+      // Bright warm-tinted sunlight crop (high R, medium G, lower B)
+      final sunlit = img.Image(width: 64, height: 64);
+      for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+          final tex = (x * 3 + y * 5) % 20;
+          sunlit.setPixelRgb(
+            x,
+            y,
+            (225 + tex).clamp(0, 255),
+            (195 + tex).clamp(0, 255),
+            (145 + tex).clamp(0, 255),
+          );
+        }
+      }
+      final beforeStats = FaceRecognizer.analyzeFaceLighting(sunlit);
+      expect(beforeStats['avg']!, greaterThan(185.0));
+
+      final processed = FaceRecognizer.preprocessFace(sunlit);
+      final afterStats = FaceRecognizer.analyzeFaceLighting(processed);
+      expect(afterStats['avg']!, lessThan(beforeStats['avg']!));
+      expect(afterStats['avg']!, inInclusiveRange(95.0, 165.0));
+
+      double rSum = 0, bSum = 0;
+      for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+          final p = processed.getPixel(x, y);
+          rSum += p.r.toDouble();
+          bSum += p.b.toDouble();
+        }
+      }
+      final rbDiffAfter = (rSum - bSum).abs() / (64 * 64);
+      expect(rbDiffAfter, lessThan(45.0)); // narrowed from 80.0
+    });
+
+    test('LivenessDetector tone-mapping activates only on extreme scenes and preserves hue', () {
+      expect(
+        LivenessDetector.computeToneMappingGamma(
+          avgFaceLuma: 128.0,
+          highlightRatio: 0.02,
+        ),
+        isNull,
+      );
+
+      final sunGamma = LivenessDetector.computeToneMappingGamma(
+        avgFaceLuma: 205.0,
+        highlightRatio: 0.25,
+      );
+      expect(sunGamma, isNotNull);
+      expect(sunGamma!, greaterThan(1.0));
+
+      final mapped = LivenessDetector.toneMapRgbPixel(230.0, 184.0, 138.0, sunGamma);
+      expect(mapped.$1, lessThan(230.0));
+      // Relative channel proportions stay consistent (hue preserved)
+      expect(mapped.$1 / mapped.$3, closeTo(230.0 / 138.0, 0.02));
+    });
+
+    test('evaluateCombinedLiveness handles EV-compensated outdoor sunlight safely', () {
+      const liveSunlight = LivenessResult(
+        isLive: true,
+        liveScore: 0.95,
+        spoofPrintScore: 0.03,
+        spoofReplayScore: 0.05,
+        nnLiveScore: 0.60,
+        uidaiAttempted: true,
+      );
+      const weakOutdoorFlashLoweredLuma = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: false,
+        brightAmbient: false,
+        deltaRB: 0.1,
+        normDeltaRB: 0.001,
+        positiveZones: 0,
+        avgLuma: 145.0,
+      );
+      const oppositeShiftFlash = ScreenFlashResult(
+        passed: false,
+        sufficientData: true,
+        oppositeShift: true,
+        brightAmbient: false,
+        deltaRB: -1.8,
+        normDeltaRB: -0.012,
+        positiveZones: 0,
+        avgLuma: 145.0,
+      );
+
+      // Without negative EV context, weak indoor flash is rejected.
+      expect(
+        evaluateCombinedLiveness(liveSunlight, weakOutdoorFlashLoweredLuma),
+        isNotNull,
+      );
+      // With camera EV pulled significantly negative for sunlight, live passes.
+      expect(
+        evaluateCombinedLiveness(
+          liveSunlight,
+          weakOutdoorFlashLoweredLuma,
+          cameraEv: -1.0,
+        ),
+        isNull,
+      );
+      // Opposite color shift still hard-fails even in sunlight EV compensation.
+      expect(
+        evaluateCombinedLiveness(
+          liveSunlight,
+          oppositeShiftFlash,
+          cameraEv: -1.0,
+        ),
+        isNotNull,
+      );
+    });
   });
 }

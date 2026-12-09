@@ -410,7 +410,7 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         return;
       }
 
-      if (lightingDiff > 90.0) {
+      if (lightingDiff > 115.0) {
         _handleFailedAttempt(
           'Lighting is too uneven. Avoid direct side/backlight.',
         );
@@ -526,7 +526,11 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
       return;
     }
 
-    final failure = evaluateCombinedLiveness(pendingStill, flashResult);
+    final failure = evaluateCombinedLiveness(
+      pendingStill,
+      flashResult,
+      cameraEv: _lightingTuner.currentEv,
+    );
     if (failure != null) {
       _handleFailedAttempt(failure);
       return;
