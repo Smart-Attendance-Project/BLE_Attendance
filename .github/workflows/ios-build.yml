@@ -1,0 +1,110 @@
+name: iOS build
+
+on:
+  push:
+    branches:
+      - main
+      - ios-support
+  pull_request:
+    paths:
+      - "mobile/ble_attendance_mobile/**"
+      - ".github/workflows/ios-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and smoke test iOS app without signing
+    # This version of ML Kit provides an x86_64 simulator slice.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      # SwiftProtobuf 1.41 uses Swift 6.2, newer than the runner's default.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.41.7'
+          cache: true
+
+      - name: Install Flutter packages
+        working-directory: mobile/ble_attendance_mobile
+        run: |
+          flutter precache --ios
+          flutter pub get
+
+      - name: Restore CocoaPods downloads
+        id: pods-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ios-pods-${{ runner.arch }}-${{ hashFiles('mobile/ble_attendance_mobile/pubspec.lock', 'mobile/ble_attendance_mobile/ios/Podfile') }}
+
+      - name: Install CocoaPods dependencies
+        working-directory: mobile/ble_attendance_mobile/ios
+        run: pod install --repo-update
+
+      - name: Save CocoaPods downloads
+        if: steps.pods-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ steps.pods-cache.outputs.cache-primary-key }}
+
+      - name: Run Dart tests
+        working-directory: mobile/ble_attendance_mobile
+        run: flutter test --reporter expanded
+
+      - name: Analyze Flutter project
+        working-directory: mobile/ble_attendance_mobile
+        run: flutter analyze
+
+      - name: Build iOS device app without signing
+        working-directory: mobile/ble_attendance_mobile
+        run: flutter build ios --release --no-codesign
+
+      - name: Build iOS simulator app without signing
+        working-directory: mobile/ble_attendance_mobile
+        run: flutter build ios --simulator --debug --no-codesign
+
+      - name: Launch app on an iPhone simulator
+        working-directory: mobile/ble_attendance_mobile
+        run: |
+          device=$(xcrun simctl list devices available -j | jq -er \
+            '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          app=build/ios/iphonesimulator/Runner.app
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "$app"
+          launch=$(xcrun simctl launch "$device" "$bundle_id")
+          sleep 5
+          kill -0 "${launch##*: }"
+          xcrun simctl io "$device" screenshot "${RUNNER_TEMP}/ios-launch.png"
+
+      - name: Package app bundles
+        working-directory: mobile/ble_attendance_mobile
+        run: |
+          tar -czf "${RUNNER_TEMP}/iphoneos.tar.gz" -C build/ios/iphoneos Runner.app
+          tar -czf "${RUNNER_TEMP}/iphonesimulator.tar.gz" -C build/ios/iphonesimulator Runner.app
+
+      - name: Upload unsigned builds and simulator screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-builds-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/iphoneos.tar.gz
+            ${{ runner.temp }}/iphonesimulator.tar.gz
+            ${{ runner.temp }}/ios-launch.png

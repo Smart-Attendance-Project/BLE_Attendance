@@ -14,6 +14,10 @@ class OfflineAttendanceExporter {
 
     Directory? baseDir;
 
+    if (!kIsWeb && Platform.isIOS) {
+      baseDir = await getApplicationDocumentsDirectory();
+    }
+
     // On Android, check the public Downloads directory first so the teacher
     // can easily locate and open the exported XML file in their phone's Files app.
     if (!kIsWeb && Platform.isAndroid) {
