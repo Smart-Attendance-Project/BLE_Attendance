@@ -9,6 +9,7 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+from http.cookies import SimpleCookie
 from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError
@@ -143,18 +144,22 @@ class Scenario:
             )
         return value
 
-    def call(self, method, route, *, actor=None, payload=None, query=None, status=200, remember=None):
+    def call(self, method, route, *, actor=None, payload=None, query=None, status=200, remember=None, extra_headers=None):
         path = route.format_map(self.ids)
         if query:
             path += "?" + urlencode(query)
-        code, headers, raw = send(self.base, method, path, self.tokens.get(actor), payload)
+        code, headers, raw = send(self.base, method, path, self.tokens.get(actor), payload, extra_headers=extra_headers)
         assert code == status, (self.implementation, method, path, status, code, raw)
-        content_type = headers["Content-Type"]
+        assert len(headers.get("X-Request-ID", "")) == 32
+        content_type = headers.get("Content-Type", "")
         metadata = {}
-        for name in ("Content-Disposition", "WWW-Authenticate"):
+        for name in ("Content-Disposition", "WWW-Authenticate", "Cache-Control"):
             if name in headers:
                 metadata[name] = headers[name]
-        if content_type.startswith("application/json"):
+        if status == 204:
+            assert raw == b""
+            value = {"set_cookie": headers.get("Set-Cookie", "")}
+        elif content_type.startswith("application/json"):
             value = json.loads(raw)
             if remember:
                 if "access_token" in value:
@@ -181,7 +186,8 @@ class Scenario:
         else:
             value = raw
         self.operations.add((method, route))
-        self.responses.append((method, route, code, content_type, metadata, self.normalize(value)))
+        recorded_value = None if status == 204 else value
+        self.responses.append((method, route, code, content_type, metadata, self.normalize(recorded_value)))
         return value
 
     def login(self, identifier, label):
@@ -215,6 +221,25 @@ class Scenario:
             "full_name": "Parity Admin", "admin_id": "PARITY02", "password": PASSWORD,
         }, remember="new_admin")
         call("GET", "/admin/admins", actor="admin")
+        web_headers = {"Origin": "http://localhost:5173", "X-BLE-Web": "1"}
+        call("POST", "/auth/web/login", payload={"identifier": "PARITY02", "password": PASSWORD}, status=403)
+        web_login = call(
+            "POST", "/auth/web/login", payload={"identifier": "PARITY02", "password": PASSWORD},
+            extra_headers=web_headers, status=204,
+        )
+        parsed_cookie = SimpleCookie(web_login["set_cookie"])
+        assert "ble_session" in parsed_cookie
+        assert parsed_cookie["ble_session"]["httponly"]
+        assert parsed_cookie["ble_session"]["samesite"].lower() == "strict"
+        assert parsed_cookie["ble_session"]["max-age"] == "1800"
+        cookie_header = {"Cookie": f"ble_session={parsed_cookie['ble_session'].value}"}
+        assert call("GET", "/auth/me", extra_headers=cookie_header)["admin_id"] == "PARITY02"
+        call("POST", "/auth/web/logout", extra_headers=cookie_header, status=403)
+        web_logout = call(
+            "POST", "/auth/web/logout", extra_headers={**cookie_header, **web_headers}, status=204,
+        )
+        assert SimpleCookie(web_logout["set_cookie"])["ble_session"]["max-age"] == "0"
+        call("GET", "/auth/me", extra_headers=cookie_header, status=401)
         call("POST", "/auth/register", payload={
             "full_name": "Parity Student", "role": "student", "identifier": "25CE001", "password": PASSWORD,
         }, remember="student_user")
@@ -293,6 +318,9 @@ class Scenario:
         })
         call("GET", "/teacher/me/divisions", actor="teacher")
         assert len(call("GET", "/teacher/divisions/{division}/students", actor="teacher")) == 3
+        call("POST", "/admin/schedule-slots", actor="admin", payload={**slot, "room": "R3"})
+        mobile_slots = call("GET", "/teacher/me/schedule/today/slots", actor="teacher")
+        assert [row["student_id"] for row in mobile_slots[0]["roster"]] == ["25CE001", "25CE002", "25CE003"]
         assert call("POST", "/auth/login", payload={"identifier": "25CE001", "password": "another-password"},
                     remember="student")["division_ids"] == [division["id"]]
         self.login("25CE002", "second")
@@ -325,22 +353,44 @@ class Scenario:
             {"student_id": "25CE002", "is_present": True},
             {"student_id": "25CE999", "is_present": True},
         ])
-        assert call("GET", report_path, actor="teacher")["present_students"] == 2
+        assert call("GET", report_path, actor="teacher")["present_students"] == 1
         call("POST", teacher_prefix + "/attendance/override", actor="teacher", payload={
             "student_user_id": self.ids["second"], "is_present": False, "reason": "Test correction",
         })
         call("POST", "/admin/sessions/{session}/attendance/override", actor="admin", payload={
-            "student_user_id": self.ids["second"], "is_present": True, "reason": "Test correction",
+            "student_user_id": self.ids["second"], "is_present": True, "reason": "Test correction with token=secret123",
         })
+        call("POST", teacher_prefix + "/lock", actor="teacher", status=409)
+        call("POST", "/sessions/{session}/end", actor="teacher")
+        dates = {"assignment_id": assignment["id"], "from_date": "2000-01-01", "to_date": "2099-12-31"}
+        call("GET", "/teacher/attendance/export", actor="teacher", query=dates, status=409)
+        call("POST", teacher_prefix + "/attendance/batch-submit", actor="teacher", payload=[
+            {"student_id": "25CE001", "is_present": True, "verified": True},
+            {"student_id": "25CE003", "is_present": False},
+        ])
         call("POST", teacher_prefix + "/lock", actor="teacher")
         call("POST", teacher_prefix + "/attendance/batch-submit", actor="teacher", payload=[], status=409)
-        call("POST", "/sessions/{session}/end", actor="teacher")
         assert call("GET", report_path, actor="teacher")["present_students"] == 2
-        dates = {"assignment_id": assignment["id"], "from_date": "2000-01-01", "to_date": "2099-12-31"}
         call("GET", "/teacher/me/sessions", actor="teacher", query=dates)
         export = call("GET", "/teacher/attendance/export", actor="teacher", query=dates)
         assert export[1:] == [["25CE001", "P"], ["25CE002", "P"], ["25CE003", "A"]]
         call("GET", "/teacher/attendance/export", actor="teacher", query={"assignment_id": "bad"}, status=422)
+
+        offline_sync_payload = {
+            "subject": "Offline Parity Lecture",
+            "assignment_id": assignment["id"],
+            "starts_at": "2026-01-15T09:00:00Z",
+            "ends_at": "2026-01-15T09:50:00Z",
+            "decisions": [
+                {"student_id": "25CE001", "is_present": True},
+                {"student_id": "25CE003", "is_present": True, "verified": True},
+            ],
+        }
+        offline = call("POST", "/teacher/sessions/offline-sync", actor="teacher", payload=offline_sync_payload, remember="offline_session")
+        assert offline["is_active"] is False and offline["attendance_review_required"] is False
+        retried = call("POST", "/teacher/sessions/offline-sync", actor="teacher", payload={**offline_sync_payload, "subject": "Offline Parity Updated"})
+        assert retried["id"] == offline["id"]
+        assert call("GET", "/teacher/sessions/{offline_session}/attendance-summary", actor="teacher")["present_students"] == 2
 
         # Normalize the IDs used by the reference OpenAPI template only for coverage.
         contract_operations = {
@@ -348,7 +398,7 @@ class Scenario:
             for method in endpoints
         }
         aliases = {"semester": "sem_id", "slot": "slot_id", "unused_assignment": "assignment_id",
-                   "division": "division_id", "session": "session_id"}
+                   "division": "division_id", "session": "session_id", "offline_session": "session_id"}
         exercised = set(self.operations)
         for method, route in self.operations:
             for label, parameter in aliases.items():
@@ -457,3 +507,82 @@ def test_native_migrates_legacy_postgresql_schema():
             assert scenario.login("26CE100", "student")["user_id"] == "legacy-student"
             assert scenario.login(ADMIN, "admin")["role"] == "admin"
             assert scenario.call("GET", "/auth/me", actor="student")["is_super_admin"] is False
+        # Restarting Go against an existing schema must succeed idempotently (including append-only triggers).
+        with psycopg.connect(database) as connection:
+            connection.execute("DELETE FROM users WHERE admin_id=%s", (ADMIN,))
+        with server("Go", base, schema) as origin:
+            scenario = Scenario(origin, "Go", database)
+            scenario.login("26CE100", "student")
+
+
+def test_native_security_abuse_and_audit_parity():
+    base = os.getenv("NATIVE_PARITY_DATABASE_URL")
+    if not base:
+        pytest.skip("Set NATIVE_PARITY_DATABASE_URL to a PostgreSQL test database")
+    assert NATIVE.is_file(), "Build the native backend with scripts/build_native.sh"
+    with ExitStack() as stack:
+        for implementation in ("Python", "Go"):
+            schema = stack.enter_context(isolated_schema(base))
+            origin = stack.enter_context(server(implementation, base, schema))
+            database = database_url(base, schema, "Go")
+
+            # 1. Request body limits (413) + X-Request-ID correlation
+            status, headers, raw = send(origin, "POST", "/detections", payload={"session_id": "s", "rssi": -50, "pad": "x" * 5000})
+            assert status == 413, (implementation, status, raw)
+            assert json.loads(raw) == {"detail": "Request body too large"}
+            assert len(headers.get("X-Request-ID", "")) == 32
+
+            # 2. CORS preflight rejection on unapproved origin
+            status, headers, _ = send(
+                origin, "OPTIONS", "/auth/me",
+                extra_headers={"Origin": "https://unapproved.example", "Access-Control-Request-Method": "GET"},
+            )
+            assert status == 400
+            assert "Access-Control-Allow-Origin" not in headers
+
+            # 3. Brute-force login quota + denied login audit
+            for _ in range(3):
+                status, _, _ = send(origin, "POST", "/auth/login", payload={"identifier": "PARITYLOCK", "password": "bad"})
+                assert status == 401
+            status, headers, raw = send(origin, "POST", "/auth/login", payload={"identifier": "PARITYLOCK", "password": "bad"})
+            assert status == 429, (implementation, status, raw)
+            assert int(headers["Retry-After"]) >= 1
+
+            # 4. Authenticate as admin to test maxItems, monthly face reg limit, and audit events
+            status, _, raw = send(origin, "POST", "/auth/login", payload={"identifier": ADMIN, "password": PASSWORD})
+            assert status == 200
+            token = json.loads(raw)["access_token"]
+            status, _, raw = send(
+                origin, "POST", "/detections/batch", token=token,
+                payload={"detections": [{"session_id": "s", "student_identifier": "25CE001", "rssi": -55}] * 201},
+            )
+            assert status == 403  # admin lacks teacher role before/or role checked cleanly
+            # Create teacher and test maxItems=200 & monthly face limit=2
+            status, _, raw = send(origin, "POST", "/admin/teachers", token=token, payload={
+                "full_name": "Abuse Teacher", "teacher_id": "ABUSET1", "password": PASSWORD,
+            })
+            assert status == 200
+            status, _, raw = send(origin, "POST", "/auth/login", payload={"identifier": "ABUSET1", "password": PASSWORD})
+            teacher_token = json.loads(raw)["access_token"]
+            status, _, raw = send(
+                origin, "POST", "/detections/batch", token=teacher_token,
+                payload={"detections": [{"session_id": "s", "student_identifier": "25CE001", "rssi": -55}] * 201},
+            )
+            assert status == 422 and json.loads(raw)["detail"][0]["type"] == "too_long"
+
+            assert send(origin, "POST", "/auth/register-face", token=teacher_token, payload={"embedding": [0.1, 0.2]})[0] == 200
+            assert send(origin, "POST", "/auth/re-register-face", token=teacher_token, payload={"embedding": [0.1, 0.2]})[0] == 200
+            status, headers, _ = send(origin, "POST", "/auth/re-register-face", token=teacher_token, payload={"embedding": [0.1, 0.2]})
+            assert status == 429 and int(headers["Retry-After"]) >= 1
+
+            # 5. Security audit events persisted & append-only trigger enforced
+            with psycopg.connect(database) as connection:
+                outcomes = connection.execute(
+                    "SELECT action, outcome FROM security_audit_events ORDER BY id"
+                ).fetchall()
+                assert ("login", "denied") in outcomes
+                assert ("login", "allowed") in outcomes
+                assert ("face.register", "allowed") in outcomes
+                assert ("face.re-register", "allowed") in outcomes
+                with pytest.raises(psycopg.Error):
+                    connection.execute("UPDATE security_audit_events SET outcome='tampered'")

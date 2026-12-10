@@ -43,6 +43,8 @@ type schema struct {
 	Enum       []string
 	MinLength  int
 	MaxLength  int
+	MaxItems   int
+	Format     string
 }
 
 type fields []struct {
@@ -195,6 +197,11 @@ func (s *server) convert(def schema, value any, path []any, issues *[]object) an
 			report("list_type", "Input should be a valid list")
 			return nil
 		}
+		if def.MaxItems > 0 && len(input) > def.MaxItems {
+			issue := report("too_long", fmt.Sprintf("List should have at most %d items after validation, not %d", def.MaxItems, len(input)))
+			issue["ctx"] = object{"field_type": "List", "max_length": def.MaxItems, "actual_length": len(input)}
+			return nil
+		}
 		output := make([]any, len(input))
 		for index, item := range input {
 			output[index] = s.convert(*def.Items, item, appendPath(path, index), issues)
@@ -220,6 +227,11 @@ func (s *server) convert(def schema, value any, path []any, issues *[]object) an
 		if def.MaxLength > 0 && length > def.MaxLength {
 			issue := report("string_too_long", fmt.Sprintf("String should have at most %d characters", def.MaxLength))
 			issue["ctx"] = object{"max_length": def.MaxLength}
+		}
+		if def.Format == "date-time" {
+			if _, valid := tryParseDateTime(input); !valid {
+				report("datetime_from_date_parsing", "Input should be a valid datetime")
+			}
 		}
 	case "integer":
 		switch input := value.(type) {

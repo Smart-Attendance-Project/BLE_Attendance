@@ -18,9 +18,12 @@ func enrolled(r *request, session object, student any) bool {
 		student, session["division_id"], session["batch_id"]) != nil
 }
 
-func detection(r *request) any {
-	body, student := r.args(), r.user["id"]
-	session := r.one(sessionSelect+" WHERE s.id=$1 AND s.is_active", body["session_id"])
+func (s *server) detection(r *request) any {
+	body := r.args()
+	student := textValue(r.user["id"])
+	sessionID := textValue(body["session_id"])
+	s.limitDetections(r, student, map[string]int{sessionID: 1}, false)
+	session := r.one(sessionSelect+" WHERE s.id=$1 AND s.is_active", sessionID)
 	if session == nil {
 		fail(404, "Active session not found")
 	}
@@ -32,7 +35,16 @@ func detection(r *request) any {
 	return message("Detection recorded")
 }
 
-func detectionBatch(r *request) any {
+func (s *server) detectionBatch(r *request) any {
+	detections, _ := r.args()["detections"].([]any)
+	counts := map[string]int{}
+	for _, raw := range detections {
+		if item, ok := raw.(object); ok {
+			sid := textValue(item["session_id"])
+			counts[sid]++
+		}
+	}
+	s.limitDetections(r, textValue(r.user["id"]), counts, true)
 	recorded := r.exec(`INSERT INTO detections (session_id,student_user_id,rssi,proximity_ok,detected_at)
 		SELECT s.id,u.id,detection.rssi,detection.proximity_ok,clock_timestamp() AT TIME ZONE 'UTC'
 		FROM jsonb_to_recordset($1) AS detection(session_id text,student_identifier text,rssi integer,proximity_ok boolean)
@@ -43,7 +55,7 @@ func detectionBatch(r *request) any {
 			AND (a.batch_id IS NULL OR e.batch_id=a.batch_id)
 		WHERE (COALESCE(d.start_student_id,'')='' OR detection.student_identifier COLLATE "C" >= d.start_student_id)
 		  AND (COALESCE(d.end_student_id,'')='' OR detection.student_identifier COLLATE "C" <= d.end_student_id)`,
-		r.args()["detections"], r.user["id"])
+		detections, r.user["id"])
 	return message(fmt.Sprintf("%d detections recorded", recorded))
 }
 
@@ -56,16 +68,24 @@ func ratio(detections int64, start, end time.Time) float64 {
 	return min(1, rounded)
 }
 
-func finalizeAttendance(r *request) any {
-	body, student := r.args(), r.user["id"]
+func (s *server) finalizeAttendance(r *request) any {
+	body := r.args()
+	student := textValue(r.user["id"])
+	sessionID := textValue(body["session_id"])
+	s.enforceLimits(
+		r,
+		quotaRule{scope: []string{"finalize-account", student}, quota: 12, seconds: 60, cost: 1},
+		quotaRule{scope: []string{"finalize-session", student, sessionID}, quota: 4, seconds: 60, cost: 1},
+	)
 	return r.transaction(func() any {
-		session := requireSession(r, body["session_id"], nil, sessionReadLock)
+		session := requireSession(r, body["session_id"], nil, sessionWriteLock)
 		if !enrolled(r, session, student) {
 			fail(403, "Student is not enrolled in this class")
 		}
-		if !flag(session["finalization_open"]) {
+		if flag(session["attendance_locked"]) || !flag(session["finalization_open"]) {
 			fail(409, "Finalization not open")
 		}
+		s.audit(r, r.db, "attendance.finalize", student, r.user, session["id"], "allowed", nil)
 		now := nowUTC()
 		count := r.one("SELECT count(*) AS detections FROM detections WHERE session_id=$1 AND student_user_id=$2 AND proximity_ok",
 			session["id"], student)["detections"].(int64)
@@ -76,13 +96,11 @@ func finalizeAttendance(r *request) any {
 			finalized = now
 		}
 		return r.one(`INSERT INTO attendance (session_id,student_user_id,presence_ratio,is_present,biometric_verified,overridden_by_teacher,finalized_at)
-			VALUES ($1,$2,$3,$4,$5,false,$6) ON CONFLICT (session_id,student_user_id) DO UPDATE SET
-			presence_ratio=CASE WHEN EXCLUDED.presence_ratio > 0 THEN EXCLUDED.presence_ratio ELSE attendance.presence_ratio END,
+			VALUES ($1,$2,$3,false,$4,false,$5) ON CONFLICT (session_id,student_user_id) DO UPDATE SET
+			presence_ratio=CASE WHEN attendance.overridden_by_teacher THEN attendance.presence_ratio ELSE GREATEST(EXCLUDED.presence_ratio, COALESCE(attendance.presence_ratio, 0)) END,
 			biometric_verified=EXCLUDED.biometric_verified,
-			is_present=EXCLUDED.biometric_verified AND
-				(CASE WHEN EXCLUDED.presence_ratio > 0 THEN EXCLUDED.presence_ratio ELSE attendance.presence_ratio END) >= 0.75,
 			finalized_at=COALESCE(EXCLUDED.finalized_at,attendance.finalized_at) RETURNING `+attendanceFields,
-			session["id"], student, presence, presence >= 0.75 && verified, verified, finalized)
+			session["id"], student, presence, verified, finalized)
 	})
 }
 
@@ -94,20 +112,26 @@ func protectedSession(r *request, lock sessionLock) object {
 	return requireSession(r, r.path["session_id"], owner, lock)
 }
 
-func overrideAttendance(r *request) any {
+func (s *server) overrideAttendance(r *request) any {
 	return r.transaction(func() any {
 		session := protectedSession(r, sessionWriteLock)
 		if flag(session["attendance_locked"]) {
 			fail(409, "Attendance is locked")
 		}
 		body := r.args()
-		student := body["student_user_id"]
+		student := textValue(body["student_user_id"])
 		if r.one("SELECT id FROM users WHERE id=$1 AND role='student'", student) == nil {
 			fail(404, "Student not found")
 		}
 		if !enrolled(r, session, student) {
 			fail(403, "Student is not enrolled in this class")
 		}
+		prev := r.one("SELECT is_present FROM attendance WHERE session_id=$1 AND student_user_id=$2", session["id"], student)
+		var oldPresent any
+		if prev != nil {
+			oldPresent = prev["is_present"]
+		}
+		s.auditOverride(r, r.db, r.user, textValue(session["id"]), student, oldPresent, flag(body["is_present"]), textValue(body["reason"]))
 		return r.one(`INSERT INTO attendance
 			(session_id,student_user_id,presence_ratio,is_present,biometric_verified,overridden_by_teacher,override_reason)
 			VALUES ($1,$2,0,$3,false,true,$4) ON CONFLICT (session_id,student_user_id) DO UPDATE
@@ -116,49 +140,153 @@ func overrideAttendance(r *request) any {
 	})
 }
 
-func batchAttendance(r *request) any {
+func (s *server) applyBatchAttendanceDecisions(r *request, session object, entries []any, overrideReason string) int {
+	var studentIDs []string
+	seenIDs := map[string]bool{}
+	for _, raw := range entries {
+		item, ok := raw.(object)
+		if !ok {
+			continue
+		}
+		sid, ok := item["student_id"].(string)
+		if !ok || sid == "" || seenIDs[sid] {
+			continue
+		}
+		seenIDs[sid] = true
+		studentIDs = append(studentIDs, sid)
+	}
+	if len(studentIDs) == 0 {
+		return 0
+	}
+
+	userMap := map[string]string{}
+	for _, row := range r.all("SELECT id,student_id FROM users WHERE student_id=ANY($1) AND role='student'", studentIDs) {
+		userMap[textValue(row["student_id"])] = textValue(row["id"])
+	}
+
+	hasAssignment := session["assignment_id"] != nil
+	enrolledUsers := map[string]bool{}
+	if hasAssignment && session["division_id"] != nil {
+		for _, row := range r.all(
+			"SELECT student_user_id FROM division_students WHERE division_id=$1 AND ($2::integer IS NULL OR batch_id=$2)",
+			session["division_id"], session["batch_id"],
+		) {
+			enrolledUsers[textValue(row["student_user_id"])] = true
+		}
+	}
+
+	type attState struct {
+		exists    bool
+		isPresent bool
+		verified  bool
+	}
+	states := map[string]*attState{}
+	for _, row := range r.all("SELECT student_user_id,is_present,COALESCE(biometric_verified,false) AS biometric_verified FROM attendance WHERE session_id=$1", session["id"]) {
+		states[textValue(row["student_user_id"])] = &attState{
+			exists:    true,
+			isPresent: flag(row["is_present"]),
+			verified:  flag(row["biometric_verified"]),
+		}
+	}
+
+	sessionID := textValue(session["id"])
+	updated := 0
+	var upsertOrder []string
+	upsertSeen := map[string]bool{}
+	for _, raw := range entries {
+		item, ok := raw.(object)
+		if !ok {
+			continue
+		}
+		sid, ok := item["student_id"].(string)
+		if !ok || sid == "" {
+			continue
+		}
+		userID := userMap[sid]
+		if userID == "" || (hasAssignment && !enrolledUsers[userID]) {
+			continue
+		}
+		isPresent := truth(item["is_present"])
+		state := states[userID]
+		var oldPresent any
+		if state != nil {
+			oldPresent = state.isPresent
+		} else {
+			state = &attState{}
+			states[userID] = state
+		}
+		s.auditOverride(r, r.db, r.user, sessionID, userID, oldPresent, isPresent, overrideReason)
+		if v, exists := item["verified"]; exists && v != nil {
+			state.verified = truth(v)
+		}
+		state.isPresent = isPresent
+		if !upsertSeen[userID] {
+			upsertSeen[userID] = true
+			upsertOrder = append(upsertOrder, userID)
+		}
+		updated++
+	}
+
+	if len(upsertOrder) > 0 {
+		upsertItems := make([]object, 0, len(upsertOrder))
+		for _, userID := range upsertOrder {
+			st := states[userID]
+			upsertItems = append(upsertItems, object{
+				"student_user_id": userID,
+				"is_present":      st.isPresent,
+				"verified":        st.verified,
+			})
+		}
+		r.exec(`INSERT INTO attendance (session_id,student_user_id,presence_ratio,is_present,biometric_verified,overridden_by_teacher,override_reason)
+			SELECT $1,input.student_user_id,CASE WHEN input.is_present THEN 1.0 ELSE 0.0 END,input.is_present,input.verified,true,$2
+			FROM jsonb_to_recordset($3) AS input(student_user_id text,is_present boolean,verified boolean)
+			ON CONFLICT (session_id,student_user_id) DO UPDATE SET
+				presence_ratio=EXCLUDED.presence_ratio,
+				is_present=EXCLUDED.is_present,
+				biometric_verified=EXCLUDED.biometric_verified,
+				overridden_by_teacher=true,
+				override_reason=EXCLUDED.override_reason`,
+			sessionID, overrideReason, upsertItems)
+	}
+	return updated
+}
+
+func (s *server) batchAttendance(r *request) any {
 	return r.transaction(func() any {
 		session := protectedSession(r, sessionWriteLock)
 		if flag(session["attendance_locked"]) {
 			fail(409, "Attendance is locked")
 		}
-		items := []object{}
-		for _, entry := range r.body.([]any) {
-			item := entry.(object)
-			if id, ok := item["student_id"].(string); ok {
-				items = append(items, object{"student_id": id, "is_present": truth(item["is_present"])})
-			}
-		}
-		if len(items) == 0 {
-			return message("0 attendance records saved")
-		}
-		rows := r.one(`WITH eligible AS (
-			SELECT u.id,input.is_present,input.position
-			FROM ROWS FROM (
-				jsonb_to_recordset($1) AS (student_id text,is_present boolean)
-			) WITH ORDINALITY AS input(student_id,is_present,position)
-			JOIN users u ON u.student_id=input.student_id
-			WHERE $3::integer IS NULL OR EXISTS (
-				SELECT 1 FROM division_students e WHERE e.student_user_id=u.id AND e.division_id=$3
-					AND ($4::integer IS NULL OR e.batch_id=$4)
-			)
-		), latest AS (
-			SELECT DISTINCT ON (id) id,is_present FROM eligible ORDER BY id,position DESC
-		), updates AS (
-			INSERT INTO attendance (session_id,student_user_id,presence_ratio,is_present,biometric_verified,overridden_by_teacher,override_reason)
-			SELECT $2,id,CASE WHEN is_present THEN 1 ELSE 0 END,is_present,false,true,'BLE batch submit' FROM latest
-			ON CONFLICT (session_id,student_user_id) DO UPDATE SET presence_ratio=EXCLUDED.presence_ratio,
-				is_present=EXCLUDED.is_present,overridden_by_teacher=true,override_reason=EXCLUDED.override_reason
-		) SELECT count(*) AS updated FROM eligible`, items, session["id"], session["division_id"], session["batch_id"])
-		return message(fmt.Sprintf("%d attendance records saved", rows["updated"]))
+		entries, _ := r.body.([]any)
+		updated := s.applyBatchAttendanceDecisions(r, session, entries, "BLE batch submit")
+		return message(fmt.Sprintf("%d attendance records saved", updated))
 	})
 }
 
-func lockAttendance(r *request) any {
-	if r.exec("UPDATE sessions SET attendance_locked=true WHERE id=$1 AND teacher_user_id=$2", r.path["session_id"], r.user["id"]) == 0 {
-		fail(404, "Session not found")
-	}
-	return message("Attendance locked")
+func (s *server) lockAttendance(r *request) any {
+	return r.transaction(func() any {
+		session := requireSession(r, r.path["session_id"], r.user["id"], sessionWriteLock)
+		if flag(session["attendance_review_required"]) {
+			unreviewed := flag(session["is_active"])
+			if !unreviewed {
+				summary := attendanceSummaryFor(r, session)
+				for _, row := range summary["records"].([]object) {
+					if !flag(row["overridden_by_teacher"]) {
+						unreviewed = true
+						break
+					}
+				}
+			}
+			if unreviewed {
+				fail(409, "End the session and review all students before locking")
+			}
+		}
+		s.audit(r, r.db, "attendance.lock", textValue(session["id"]), r.user, session["id"], "allowed", object{
+			"was_locked": flag(session["attendance_locked"]),
+		})
+		r.exec("UPDATE sessions SET attendance_locked=true WHERE id=$1", session["id"])
+		return message("Attendance locked")
+	})
 }
 
 func sessionDetections(r *request) any {
@@ -171,8 +299,7 @@ func sessionDetections(r *request) any {
 	return rows
 }
 
-func attendanceSummary(r *request) any {
-	session := protectedSession(r, sessionNoLock)
+func attendanceSummaryFor(r *request, session object) object {
 	rows := r.all(`WITH detections_in_session AS (
 		SELECT student_user_id,count(*) AS detection_count,count(*) FILTER (WHERE proximity_ok) AS valid_count
 		FROM detections WHERE session_id=$1 GROUP BY student_user_id
@@ -184,6 +311,7 @@ func attendanceSummary(r *request) any {
 	)
 	SELECT u.id AS student_user_id,u.student_id,u.full_name AS student_name,
 		COALESCE(d.detection_count,0) AS detection_count,COALESCE(d.valid_count,0) AS valid_count,
+		(a.student_user_id IS NOT NULL) AS has_attendance,
 		a.presence_ratio,COALESCE(a.is_present,false) AS is_present,COALESCE(a.biometric_verified,false) AS biometric_verified,
 		COALESCE(a.overridden_by_teacher,false) AS overridden_by_teacher,a.override_reason
 	FROM students s JOIN users u ON u.id=s.student_user_id
@@ -195,18 +323,47 @@ func attendanceSummary(r *request) any {
 		end = nowUTC()
 	}
 	start := session["starts_at"].(time.Time)
+	reviewRequired := flag(session["attendance_review_required"])
 	present := 0
 	for _, row := range rows {
-		if !flag(row["overridden_by_teacher"]) {
-			presence := ratio(row["valid_count"].(int64), start, end)
-			row["presence_ratio"] = presence
-			row["is_present"] = presence >= 0.75 && flag(row["biometric_verified"])
+		computed := ratio(row["valid_count"].(int64), start, end)
+		hasAtt := flag(row["has_attendance"])
+		if !hasAtt {
+			row["presence_ratio"] = computed
+			row["is_present"] = false
+		} else if !flag(row["overridden_by_teacher"]) {
+			if reviewRequired {
+				stored, _ := row["presence_ratio"].(float64)
+				if stored > computed {
+					row["presence_ratio"] = stored
+				} else {
+					row["presence_ratio"] = computed
+				}
+				row["is_present"] = false
+			} else {
+				row["presence_ratio"] = computed
+				row["is_present"] = computed >= 0.75 && flag(row["biometric_verified"])
+			}
 		}
 		delete(row, "valid_count")
+		delete(row, "has_attendance")
 		if flag(row["is_present"]) {
 			present++
 		}
 	}
-	return object{"session_id": session["id"], "subject": session["subject"], "starts_at": isoTimestamp(start),
-		"ends_at": isoTimestamp(session["ends_at"]), "total_students": len(rows), "present_students": present, "records": rows}
+	return object{
+		"session_id":                 session["id"],
+		"subject":                    session["subject"],
+		"starts_at":                  isoTimestamp(start),
+		"ends_at":                    isoTimestamp(session["ends_at"]),
+		"total_students":             len(rows),
+		"present_students":           present,
+		"records":                    rows,
+		"attendance_review_required": reviewRequired,
+	}
+}
+
+func attendanceSummary(r *request) any {
+	session := protectedSession(r, sessionNoLock)
+	return attendanceSummaryFor(r, session)
 }

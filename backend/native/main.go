@@ -1,21 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,31 +34,45 @@ type database interface {
 }
 
 type server struct {
-	db           *pgxpool.Pool
-	contract     apiContract
-	secret       []byte
-	jwtAlgorithm string
-	jwtLifetime  time.Duration
-	mux          *http.ServeMux
+	db                *pgxpool.Pool
+	contract          apiContract
+	secret            []byte
+	jwtAlgorithm      string
+	jwtLifetime       time.Duration
+	appEnv            string
+	allowedWebOrigins []string
+	auditIPEnabled    bool
+	mux               *http.ServeMux
 }
+
+type requestIDContextKey struct{}
 
 type request struct {
 	*http.Request
-	db    database
-	user  object
-	body  any
-	query object
-	path  object
+	db        database
+	user      object
+	body      any
+	query     object
+	path      object
+	requestID string
+	cookies   []*http.Cookie
 }
 
+type noContent struct{}
+
 type apiError struct {
-	status int
-	detail any
-	bearer bool
+	status  int
+	detail  any
+	bearer  bool
+	headers map[string]string
 }
 
 func fail(status int, detail string) {
 	panic(apiError{status: status, detail: detail})
+}
+
+func failHeaders(status int, detail string, headers map[string]string) {
+	panic(apiError{status: status, detail: detail, headers: headers})
 }
 
 func check(err error) {
@@ -96,6 +114,9 @@ func (r *request) exec(sql string, args ...any) int64 {
 }
 
 func (r *request) transaction(run func() any) any {
+	if _, nested := r.db.(pgx.Tx); nested {
+		return run()
+	}
 	pool := r.db.(*pgxpool.Pool)
 	tx, err := pool.Begin(r.Context())
 	check(err)
@@ -147,9 +168,14 @@ func (s *server) route(method, path, role string, handler func(*request) any) {
 		panic("route missing from FastAPI contract: " + method + " " + path)
 	}
 	s.mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, httpRequest *http.Request) {
-		r := &request{Request: httpRequest, db: s.db}
+		requestID, _ := httpRequest.Context().Value(requestIDContextKey{}).(string)
+		r := &request{Request: httpRequest, db: s.db, requestID: requestID}
 		rawBody, hasBody := s.readBody(r, operation)
-		if role != "" {
+		switch role {
+		case "":
+		case "web-origin":
+			s.requireWebOrigin(r)
+		default:
 			r.user = s.authenticated(r)
 			switch role {
 			case "user":
@@ -164,7 +190,14 @@ func (s *server) route(method, path, role string, handler func(*request) any) {
 			}
 		}
 		s.validate(r, operation, rawBody, hasBody)
-		switch result := handler(r).(type) {
+		result := handler(r)
+		for _, cookie := range r.cookies {
+			http.SetCookie(w, cookie)
+		}
+		switch result := result.(type) {
+		case noContent:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNoContent)
 		case download:
 			w.Header().Set("Content-Type", result.contentType)
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", result.filename))
@@ -180,6 +213,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch recovered := recover().(type) {
 		case nil:
 		case apiError:
+			for name, value := range recovered.headers {
+				w.Header().Set(name, value)
+			}
 			if recovered.bearer {
 				w.Header().Set("WWW-Authenticate", "Bearer")
 			}
@@ -196,29 +232,35 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			plainTextReply(w, http.StatusInternalServerError, "Internal Server Error")
 		}
 	}()
+	if _, err := r.Cookie(s.browserCookieName()); err == nil || strings.HasPrefix(r.URL.Path, "/auth/web/") {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if origin := r.Header.Get("Origin"); origin != "" {
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		requestMethod := r.Header.Get("Access-Control-Request-Method")
 		if r.Method == http.MethodOptions && requestMethod != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Methods", "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT")
-			w.Header().Set("Access-Control-Max-Age", "600")
-			if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
-				w.Header().Set("Access-Control-Allow-Headers", headers)
-			}
-			if !strings.Contains(",DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT,", ","+requestMethod+",") {
-				plainTextReply(w, http.StatusBadRequest, "Disallowed CORS method")
-				return
-			}
-			plainTextReply(w, http.StatusOK, "OK")
+			s.handlePreflight(w, r, origin, requestMethod)
 			return
 		}
-		if r.Header.Get("Cookie") != "" {
+		if slices.Contains(s.allowedWebOrigins, origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-		} else {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Add("Vary", "Origin")
+		}
+	}
+	requestID := strings.ReplaceAll(uuid.NewString(), "-", "")
+	w.Header().Set("X-Request-ID", requestID)
+	if r.Method == http.MethodPost {
+		if limit, bounded := requestBodyLimits[r.URL.Path]; bounded {
+			if r.ContentLength > limit {
+				fail(http.StatusRequestEntityTooLarge, "Request body too large")
+			}
+			body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+			if err != nil {
+				fail(http.StatusBadRequest, "There was an error parsing the body")
+			}
+			if int64(len(body)) > limit {
+				fail(http.StatusRequestEntityTooLarge, "Request body too large")
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 	}
 	_, pattern := s.mux.Handler(r)
@@ -243,7 +285,43 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		fail(404, "Not Found")
 	}
-	s.mux.ServeHTTP(w, r)
+	s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, requestID)))
+}
+
+func (s *server) handlePreflight(w http.ResponseWriter, r *http.Request, origin, requestMethod string) {
+	var failures []string
+	if !slices.Contains(s.allowedWebOrigins, origin) {
+		failures = append(failures, "origin")
+	}
+	if !slices.Contains([]string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}, requestMethod) {
+		failures = append(failures, "method")
+	}
+	requestedHeaders := r.Header.Get("Access-Control-Request-Headers")
+	if requestedHeaders != "" {
+		for _, item := range strings.Split(requestedHeaders, ",") {
+			header := strings.ToLower(strings.TrimSpace(item))
+			if header == "" {
+				continue
+			}
+			switch header {
+			case "accept", "accept-language", "authorization", "content-language", "content-type":
+			default:
+				failures = append(failures, "headers")
+			}
+		}
+	}
+	if len(failures) > 0 {
+		plainTextReply(w, http.StatusBadRequest, "Disallowed CORS "+strings.Join(failures, ", "))
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Add("Vary", "Origin")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE")
+	w.Header().Set("Access-Control-Max-Age", "600")
+	if requestedHeaders != "" {
+		w.Header().Set("Access-Control-Allow-Headers", requestedHeaders)
+	}
+	plainTextReply(w, http.StatusOK, "OK")
 }
 
 func isDocsPath(path string) bool {
@@ -273,9 +351,70 @@ func databaseURL() string {
 	}).String()
 }
 
+func parseBoolEnv(key string) (bool, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean for %s", key)
+	}
+}
+
+func loadWebOrigins(appEnv string) ([]string, error) {
+	raw, ok := os.LookupEnv("WEB_ORIGINS")
+	var origins []string
+	if !ok || strings.TrimSpace(raw) == "" {
+		if appEnv == "dev" {
+			origins = []string{"http://localhost:5173", "http://127.0.0.1:5173"}
+		} else {
+			origins = []string{}
+		}
+	} else if strings.HasPrefix(strings.TrimSpace(raw), "[") {
+		if err := json.Unmarshal([]byte(raw), &origins); err != nil {
+			return nil, fmt.Errorf("parse WEB_ORIGINS: %w", err)
+		}
+	} else {
+		for _, item := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				origins = append(origins, trimmed)
+			}
+		}
+	}
+	for _, origin := range origins {
+		parsed, err := url.Parse(origin)
+		if err != nil {
+			return nil, errors.New("WEB_ORIGINS must contain exact HTTPS origins (local HTTP is allowed in dev)")
+		}
+		host := parsed.Hostname()
+		local := appEnv == "dev" && parsed.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")
+		if (parsed.Scheme != "https" && !local) ||
+			host == "" || strings.Contains(parsed.Host, "*") || parsed.User != nil ||
+			parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
+			strings.ContainsAny(origin, "?#") {
+			return nil, errors.New("WEB_ORIGINS must contain exact HTTPS origins (local HTTP is allowed in dev)")
+		}
+	}
+	return origins, nil
+}
+
 func run() error {
 	if err := godotenv.Load(".env"); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("load .env: %w", err)
+	}
+	appEnv := env("APP_ENV", "dev")
+	allowedWebOrigins, err := loadWebOrigins(appEnv)
+	if err != nil {
+		return err
+	}
+	auditIPEnabled, err := parseBoolEnv("SECURITY_AUDIT_IP_ENABLED")
+	if err != nil {
+		return err
 	}
 	algorithm := env("JWT_ALGORITHM", "HS256")
 	if !allowedAlgorithm(algorithm) {
@@ -309,6 +448,7 @@ func run() error {
 	app := &server{
 		db: pool, secret: []byte(env("JWT_SECRET", "change-this-in-production")),
 		jwtAlgorithm: algorithm, jwtLifetime: time.Duration(minutes) * time.Minute,
+		appEnv: appEnv, allowedWebOrigins: allowedWebOrigins, auditIPEnabled: auditIPEnabled,
 		mux: http.NewServeMux(),
 	}
 	if err := app.docs(dir); err != nil {

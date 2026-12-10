@@ -27,10 +27,11 @@ for filename, response in {
 
 statements = ["SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext('ble_attendance_schema'))"]
 indexes = []
+triggers = []
 
 
 def capture(sql, *args, **kwargs):
-    statement = str(sql.compile(dialect=engine.dialect)).strip()
+    statement = str(sql.compile(dialect=engine.dialect)).strip().rstrip(";").strip()
     if statement.startswith("CREATE TYPE userrole"):
         statement = f"DO $$ BEGIN {statement}; EXCEPTION WHEN duplicate_object THEN NULL; END $$"
     elif statement.startswith("CREATE TABLE"):
@@ -39,6 +40,13 @@ def capture(sql, *args, **kwargs):
         statement = statement.replace("CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX IF NOT EXISTS ", 1)
     elif statement.startswith("CREATE INDEX"):
         statement = statement.replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+    elif statement.startswith("CREATE TRIGGER "):
+        statement = f"DO $$ BEGIN {statement}; EXCEPTION WHEN duplicate_object THEN NULL; END $$"
+        triggers.append(statement)
+        return
+    elif statement.startswith("CREATE OR REPLACE FUNCTION "):
+        triggers.append(statement)
+        return
     if " INDEX IF NOT EXISTS " in statement:
         indexes.append(statement)
     else:
@@ -52,6 +60,22 @@ legacy_columns = [
     "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS finalization_open BOOLEAN DEFAULT FALSE",
     "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS assignment_id INTEGER REFERENCES teacher_assignments(id)",
     "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS attendance_locked BOOLEAN DEFAULT FALSE",
+    """DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'sessions'
+          AND column_name = 'attendance_review_required'
+    ) THEN
+        ALTER TABLE sessions ADD COLUMN attendance_review_required BOOLEAN NOT NULL DEFAULT FALSE;
+        UPDATE sessions SET attendance_review_required = TRUE
+        WHERE is_active AND NOT COALESCE(attendance_locked, FALSE);
+        UPDATE attendance SET is_present = FALSE, overridden_by_teacher = FALSE, override_reason = NULL
+        WHERE session_id IN (SELECT id FROM sessions WHERE attendance_review_required)
+          AND NOT COALESCE(overridden_by_teacher, FALSE);
+    END IF;
+END $$""",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_id VARCHAR(16) UNIQUE",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_super_admin BOOLEAN DEFAULT FALSE",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS face_embedding JSON",
@@ -59,4 +83,4 @@ legacy_columns = [
     "ALTER TABLE divisions ADD COLUMN IF NOT EXISTS start_student_id VARCHAR(16)",
     "ALTER TABLE divisions ADD COLUMN IF NOT EXISTS end_student_id VARCHAR(16)",
 ]
-(output / "schema.sql").write_text(";\n\n".join(statements + legacy_columns + indexes) + ";\n")
+(output / "schema.sql").write_text(";\n\n".join(statements + legacy_columns + indexes + triggers) + ";\n")

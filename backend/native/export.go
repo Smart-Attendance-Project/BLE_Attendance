@@ -16,7 +16,8 @@ func exportAttendance(r *request) any {
 	}
 	from, to := textValue(r.query["from_date"]), textValue(r.query["to_date"])
 	start, end := parseDateTime(from), parseDateTime(to+"T23:59:59")
-	sessions := r.all(`SELECT id,starts_at FROM sessions
+	sessions := r.all(`SELECT id,starts_at,COALESCE(attendance_locked,false) AS attendance_locked,
+		COALESCE(attendance_review_required,false) AS attendance_review_required FROM sessions
 		WHERE assignment_id=$1 AND starts_at BETWEEN $2 AND $3 AND NOT is_active ORDER BY starts_at`, assignment["id"], start, end)
 	students := r.all(`SELECT u.id,u.student_id FROM division_students e JOIN users u ON u.id=e.student_user_id
 		WHERE e.division_id=$1 AND ($2::integer IS NULL OR e.batch_id=$2) ORDER BY u.student_id`, assignment["division_id"], assignment["batch_id"])
@@ -26,9 +27,19 @@ func exportAttendance(r *request) any {
 	}
 	type attendanceKey struct{ sessionID, studentID string }
 	present := map[attendanceKey]bool{}
+	unreviewed := map[string]bool{}
 	if len(sessionIDs) != 0 {
-		for _, row := range r.all(`SELECT session_id,student_user_id,is_present FROM attendance WHERE session_id=ANY($1)`, sessionIDs) {
-			present[attendanceKey{textValue(row["session_id"]), textValue(row["student_user_id"])}] = flag(row["is_present"])
+		for _, row := range r.all(`SELECT session_id,student_user_id,is_present,COALESCE(overridden_by_teacher,false) AS overridden_by_teacher FROM attendance WHERE session_id=ANY($1)`, sessionIDs) {
+			sid := textValue(row["session_id"])
+			present[attendanceKey{sid, textValue(row["student_user_id"])}] = flag(row["is_present"])
+			if !flag(row["overridden_by_teacher"]) {
+				unreviewed[sid] = true
+			}
+		}
+	}
+	for _, session := range sessions {
+		if flag(session["attendance_review_required"]) && !flag(session["attendance_locked"]) && unreviewed[textValue(session["id"])] {
+			fail(409, "Review and lock attendance for every session in the export range")
 		}
 	}
 	workbook := excelize.NewFile()
