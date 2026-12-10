@@ -36,6 +36,7 @@ require File.expand_path(
 flutter_ios_podfile_setup
 
 target 'Runner' do
+  use_frameworks! :linkage => :static
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
 
   target 'RunnerTests' do
@@ -55,6 +56,8 @@ post_install do |installer|
     target.build_configurations.each do |config|
       config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = $iOSVersion
       config.build_settings['EXCLUDED_ARCHS[sdk=*]'] = 'armv7'
+      # ML Kit 7 ships an x86_64 simulator slice and an arm64 device slice.
+      config.build_settings['EXCLUDED_ARCHS[sdk=iphonesimulator*]'] = '$(inherited) i386 arm64'
     end
 
     # permission_handler disables permission groups unless their iOS macros
