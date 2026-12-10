@@ -13,7 +13,7 @@ The local Xcode and device distribution steps below use macOS.
 
 ## Prerequisites
 
-- macOS with Xcode 15.3+ installed (get it from the Mac App Store)
+- macOS with Xcode 26+ installed (get it from the Mac App Store)
 - Flutter SDK installed on macOS (`flutter --version` to verify)
 - An Apple Developer account — free works for sideloading, paid ($99/yr) is required for TestFlight
 - CocoaPods installed

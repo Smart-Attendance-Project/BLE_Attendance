@@ -23,6 +23,9 @@ jobs:
     # This version of ML Kit provides an x86_64 simulator slice.
     runs-on: macos-15-intel
     timeout-minutes: 30
+    env:
+      # SwiftProtobuf 1.41 uses Swift 6.2, newer than the runner's default.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,9 +43,23 @@ jobs:
           flutter precache --ios
           flutter pub get
 
+      - name: Restore CocoaPods downloads
+        id: pods-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ios-pods-${{ runner.arch }}-${{ hashFiles('mobile/ble_attendance_mobile/pubspec.lock', 'mobile/ble_attendance_mobile/ios/Podfile') }}
+
       - name: Install CocoaPods dependencies
         working-directory: mobile/ble_attendance_mobile/ios
         run: pod install --repo-update
+
+      - name: Save CocoaPods downloads
+        if: steps.pods-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ steps.pods-cache.outputs.cache-primary-key }}
 
       - name: Run Dart tests
         working-directory: mobile/ble_attendance_mobile
