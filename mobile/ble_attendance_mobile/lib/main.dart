@@ -15,6 +15,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'app_notice.dart';
+import 'attendance_ble_transport.dart';
 import 'face_registration_page.dart';
 import 'face_verification_dialog.dart';
 import 'offline_attendance_page.dart';
@@ -493,29 +494,6 @@ class _LoginPageState extends State<LoginPage> {
       body: SafeArea(
         child: Stack(
           children: [
-            Positioned(
-              top: 12,
-              right: 16,
-              child: OutlinedButton.icon(
-                onPressed: _openServerSettingsSheet,
-                icon: const Icon(Icons.dns_outlined, size: 15),
-                label: const Text('Server', style: TextStyle(fontSize: 12)),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: kNavyPrimary,
-                  backgroundColor: Colors.white,
-                  side: const BorderSide(color: kBorderHairline),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                ),
-              ),
-            ),
             Center(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(24, 52, 24, 24),
@@ -700,6 +678,29 @@ class _LoginPageState extends State<LoginPage> {
                 ),
               ),
             ),
+            Positioned(
+              top: 12,
+              right: 16,
+              child: OutlinedButton.icon(
+                onPressed: _openServerSettingsSheet,
+                icon: const Icon(Icons.dns_outlined, size: 15),
+                label: const Text('Server', style: TextStyle(fontSize: 12)),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: kNavyPrimary,
+                  backgroundColor: Colors.white,
+                  side: const BorderSide(color: kBorderHairline),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -721,7 +722,7 @@ class TeacherPage extends StatefulWidget {
 
 class _TeacherPageState extends State<TeacherPage>
     with WidgetsBindingObserver {
-  final FlutterBlePeripheral _blePeripheral = FlutterBlePeripheral();
+  final _blePeripheral = AttendanceBlePeripheral();
   final FlutterReactiveBle _ble = FlutterReactiveBle();
   static const _storage = FlutterSecureStorage();
 
@@ -755,9 +756,9 @@ class _TeacherPageState extends State<TeacherPage>
   Timer? _scanRetryTimer;
   Timer? _refreshTimer;
   Timer? _sessionActiveTimer;
-  Timer? _scanCycleTimer;
   Timer? _teacherAdvertiseTimer;
   int _globalTotalHits = 0;
+  int _studentScanGeneration = 0;
   StreamSubscription<DiscoveredDevice>? _scanSub;
 
   // Today's schedule slots from server
@@ -881,9 +882,9 @@ class _TeacherPageState extends State<TeacherPage>
     _pendingSyncController.dispose();
     _pendingAttendancesNotifier.dispose();
     _blePeripheral.stop();
+    _studentScanGeneration++;
     _scanSub?.cancel();
     _scanRetryTimer?.cancel();
-    _scanCycleTimer?.cancel();
     _refreshTimer?.cancel();
     _sessionActiveTimer?.cancel();
     _serverSyncTimer?.cancel();
@@ -1600,29 +1601,33 @@ class _TeacherPageState extends State<TeacherPage>
         totalChunks: ended ? 1 : chunks.length,
         subjectChunk: ended ? '' : chunks[idx],
       );
-      final data = AdvertiseData(
-        serviceUuid: kTeacherServiceUuid,
-        includeDeviceName: false,
-        manufacturerId: kManufacturerId,
-        manufacturerData: Uint8List.fromList(payloadBytes),
-      );
-      await _blePeripheral.stop();
       await _blePeripheral.start(
-        advertiseData: data,
-        advertiseSettings: kMaxRangeAdvertiseSettings,
+        role: AttendanceBeaconRole.teacher,
+        legacyServiceUuid: kTeacherServiceUuid,
+        manufacturerId: kManufacturerId,
+        payload: payloadBytes,
+        settings: kMaxRangeAdvertiseSettings,
       );
     } catch (_) {}
   }
 
-  void _startStudentScan() {
-    _scanSub?.cancel();
-    _scanCycleTimer?.cancel();
+  Future<void> _startStudentScan() async {
+    final generation = ++_studentScanGeneration;
+    _scanRetryTimer?.cancel();
+    final previousSub = _scanSub;
+    _scanSub = null;
+    await previousSub?.cancel();
+    if (!mounted ||
+        _sessionId == null ||
+        generation != _studentScanGeneration) {
+      return;
+    }
     _isScanning = true;
-    _scanSub = _ble
-        .scanForDevices(
-          withServices: [Uuid.parse(kStudentServiceUuid)],
-          scanMode: ScanMode.lowLatency,
-          requireLocationServicesEnabled: false,
+    _scanSub = scanAttendanceBeacons(
+          ble: _ble,
+          role: AttendanceBeaconRole.student,
+          legacyServiceUuid: kStudentServiceUuid,
+          manufacturerId: kManufacturerId,
         )
         .listen(
           (device) {
@@ -1681,17 +1686,6 @@ class _TeacherPageState extends State<TeacherPage>
             _scheduleStudentScanRetry();
           },
         );
-
-    // Periodically restart the scan every 7 seconds to bypass Android/ColorOS advertisement deduplication
-    // (Minimum 6-7 seconds is required to avoid triggering Android's scan throttle: max 5 starts per 30 seconds)
-    _scanCycleTimer = Timer.periodic(const Duration(seconds: 7), (_) {
-      if (mounted && _sessionId != null && _isScanning) {
-        setState(() {
-          _isScanning = false;
-        });
-        _startStudentScan();
-      }
-    });
   }
 
   void _scheduleStudentScanRetry() {
@@ -1927,9 +1921,10 @@ class _TeacherPageState extends State<TeacherPage>
     _serverSyncTimer?.cancel();
     _serverSyncTimer = null;
     _teacherAdvertiseTimer?.cancel();
-    _scanCycleTimer?.cancel();
     _scanRetryTimer?.cancel();
-    _scanSub?.cancel();
+    _studentScanGeneration++;
+    await _scanSub?.cancel();
+    _scanSub = null;
     _isAdvertising = false;
     _isScanning = false;
 
@@ -1939,7 +1934,9 @@ class _TeacherPageState extends State<TeacherPage>
       _activeSubjectName ?? '',
       ended: true,
     );
-    final endBeaconHold = Future.delayed(const Duration(milliseconds: 1500));
+    final endBeaconHold = Future.delayed(
+      Duration(milliseconds: Platform.isIOS ? 3500 : 1500),
+    );
     final endedAt = DateTime.now().toUtc();
 
     var sessionId = _sessionId;
@@ -2317,10 +2314,11 @@ class _TeacherPageState extends State<TeacherPage>
     _sessionActiveTimer?.cancel();
     _serverSyncTimer?.cancel();
     _teacherAdvertiseTimer?.cancel();
-    _scanCycleTimer?.cancel();
     _scanRetryTimer?.cancel();
+    _studentScanGeneration++;
     await _blePeripheral.stop();
-    _scanSub?.cancel();
+    await _scanSub?.cancel();
+    _scanSub = null;
     FlutterForegroundTask.stopService();
     await widget.api.clearSession();
     if (!mounted) return;
@@ -3629,7 +3627,7 @@ class StudentPage extends StatefulWidget {
 class _StudentPageState extends State<StudentPage>
     with WidgetsBindingObserver {
   final FlutterReactiveBle _ble = FlutterReactiveBle();
-  final FlutterBlePeripheral _blePeripheral = FlutterBlePeripheral();
+  final _blePeripheral = AttendanceBlePeripheral();
 
   StreamSubscription<DiscoveredDevice>? _scanSub;
   StreamSubscription<BleStatus>? _bleStatusSub;
@@ -3642,12 +3640,14 @@ class _StudentPageState extends State<StudentPage>
   int? _currentClassDivisionId;
   int? _currentClassBatchId;
   bool _scanning = false;
+  bool _startingScan = false;
   bool _advertising = false;
   bool _finalizationOpen = false;
   bool _blePermissionsGranted = true;
   String? _scanError;
   Timer? _scanRetryTimer;
   Timer? _scanCycleTimer;
+  int _scanGeneration = 0;
   DateTime? _lastTeacherBeaconTime;
   BleStatus _bleStatus = BleStatus.unknown;
 
@@ -3721,6 +3721,7 @@ class _StudentPageState extends State<StudentPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _scanGeneration++;
     _scanSub?.cancel();
     _bleStatusSub?.cancel();
     _scanRetryTimer?.cancel();
@@ -3744,8 +3745,10 @@ class _StudentPageState extends State<StudentPage>
         return;
       }
 
-      if (status != BleStatus.ready && _scanning) {
+      if (status != BleStatus.ready && (_scanning || _startingScan)) {
+        _scanGeneration++;
         _scanSub?.cancel();
+        _scanSub = null;
         setState(() {
           _scanning = false;
           _scanError = 'Bluetooth state is $status';
@@ -3865,22 +3868,18 @@ class _StudentPageState extends State<StudentPage>
         sessionTag: _activeSessionTag,
         biometricVerified: _biometricDone,
       );
-      final data = AdvertiseData(
-        serviceUuid: kStudentServiceUuid,
-        includeDeviceName: false,
-        manufacturerId: kManufacturerId,
-        manufacturerData: Uint8List.fromList(payloadBytes),
-      );
-      await _blePeripheral.stop();
       await _blePeripheral.start(
-        advertiseData: data,
-        advertiseSettings: kMaxRangeAdvertiseSettings,
+        role: AttendanceBeaconRole.student,
+        legacyServiceUuid: kStudentServiceUuid,
+        manufacturerId: kManufacturerId,
+        payload: payloadBytes,
+        settings: kMaxRangeAdvertiseSettings,
       );
     } catch (_) {}
   }
 
   Future<void> _startScan() async {
-    if (_scanning) return;
+    if (_scanning || _startingScan) return;
     if (_bleStatus != BleStatus.ready) {
       if (mounted) {
         setState(() {
@@ -3891,234 +3890,241 @@ class _StudentPageState extends State<StudentPage>
       _scheduleScanRetry();
       return;
     }
+    _startingScan = true;
+    final generation = ++_scanGeneration;
     _scanRetryTimer?.cancel();
     _scanCycleTimer?.cancel();
-    await _scanSub?.cancel();
+    try {
+      final previousSub = _scanSub;
+      _scanSub = null;
+      await previousSub?.cancel();
+      if (!mounted ||
+          generation != _scanGeneration ||
+          _bleStatus != BleStatus.ready ||
+          !_blePermissionsGranted) {
+        return;
+      }
 
-    setState(() {
-      _scanning = true;
-      _scanError = null;
-    });
+      setState(() {
+        _scanning = true;
+        _scanError = null;
+      });
 
-    _scanSub = _ble
-        .scanForDevices(
-          withServices: [Uuid.parse(kTeacherServiceUuid)],
-          scanMode: ScanMode.lowLatency,
-          requireLocationServicesEnabled: false,
-        )
-        .listen(
-          (device) {
-            final payload = _decodeTeacherPayload(device);
-            if (payload == null) return;
+      _scanSub = scanAttendanceBeacons(
+            ble: _ble,
+            role: AttendanceBeaconRole.teacher,
+            legacyServiceUuid: kTeacherServiceUuid,
+            manufacturerId: kManufacturerId,
+          )
+          .listen(
+            (device) {
+              final payload = _decodeTeacherPayload(device);
+              if (payload == null) return;
 
-            final divId = payload['divisionId'] as int?;
-            final batchId = payload['batchId'] as int?;
-            if (divId == null ||
-                !_studentEnrollments.any((e) => e.matches(divId, batchId))) {
-              return; // Ignore neighbor teacher's beacon
-            }
-
-            final ended = payload['ended'] as bool? ?? false;
-            final sessionTag = payload['sessionTag'] as String?;
-
-            if (ended) {
-              if (sessionTag != null && sessionTag.isNotEmpty) {
-                final now = DateTime.now();
-                _endedSessionTags[sessionTag] = now;
-                _endedSessionTags.removeWhere(
-                  (_, t) => now.difference(t).inSeconds > 15,
-                );
+              final divId = payload['divisionId'] as int?;
+              final batchId = payload['batchId'] as int?;
+              if (divId == null ||
+                  !_studentEnrollments.any((e) => e.matches(divId, batchId))) {
+                return; // Ignore neighbor teacher's beacon
               }
-              final hadState =
-                  _lectureDetected ||
-                  _subject != null ||
-                  _biometricDone ||
-                  _finalizationOpen ||
-                  _currentClassDivisionId != null ||
-                  _proximityOk != null;
-              if (hadState) {
-                if (mounted) {
-                  setState(_resetStudentSessionState);
-                } else {
-                  _resetStudentSessionState();
+
+              final ended = payload['ended'] as bool? ?? false;
+              final sessionTag = payload['sessionTag'] as String?;
+
+              if (ended) {
+                if (sessionTag != null && sessionTag.isNotEmpty) {
+                  final now = DateTime.now();
+                  _endedSessionTags[sessionTag] = now;
+                  _endedSessionTags.removeWhere(
+                    (_, t) => now.difference(t).inSeconds > 15,
+                  );
                 }
+                final hadState =
+                    _lectureDetected ||
+                    _subject != null ||
+                    _biometricDone ||
+                    _finalizationOpen ||
+                    _currentClassDivisionId != null ||
+                    _proximityOk != null;
+                if (hadState) {
+                  if (mounted) {
+                    setState(_resetStudentSessionState);
+                  } else {
+                    _resetStudentSessionState();
+                  }
+                  _updateStudentAdvertising();
+                }
+                return;
+              }
+
+              // Ignore delayed packets from a session that just ended
+              if (sessionTag != null) {
+                final endedAt = _endedSessionTags[sessionTag];
+                if (endedAt != null) {
+                  if (DateTime.now().difference(endedAt).inSeconds <= 15) {
+                    return;
+                  }
+                  _endedSessionTags.remove(sessionTag);
+                }
+              }
+
+              final seq = payload['seq'] as int?;
+              final switchedTag =
+                  sessionTag != null &&
+                  _activeSessionTag != null &&
+                  sessionTag != _activeSessionTag;
+              final switchedLegacySeq =
+                  seq != null &&
+                  ((_totalBeaconReadings > 0 && seq < _totalBeaconReadings) ||
+                      (_biometricDone && seq == 0));
+              final switchedScope =
+                  _lectureDetected &&
+                  (_currentClassDivisionId != divId ||
+                      _currentClassBatchId != batchId);
+              final isRestartedSession =
+                  switchedTag || switchedLegacySeq || switchedScope;
+
+              if (isRestartedSession) {
+                _resetStudentSessionState();
+              }
+
+              var shouldUpdateAdv = false;
+              if (!_lectureDetected) {
+                _lectureDetected = true;
+                shouldUpdateAdv = true;
+              }
+              if (sessionTag != null && _activeSessionTag != sessionTag) {
+                _activeSessionTag = sessionTag;
+                shouldUpdateAdv = true;
+              }
+              if (_currentClassDivisionId != divId ||
+                  _currentClassBatchId != batchId) {
+                _currentClassDivisionId = divId;
+                _currentClassBatchId = batchId;
+                shouldUpdateAdv = true;
+              }
+
+              final rssi = device.rssi;
+              final ok = rssi > kRssiThreshold;
+
+              if (seq != null && seq > _totalBeaconReadings) {
+                _totalBeaconReadings = seq;
+                if (ok) {
+                  _inRangeHits++;
+                }
+                shouldUpdateAdv = true;
+              }
+
+              if (shouldUpdateAdv) {
                 _updateStudentAdvertising();
               }
-              return;
-            }
 
-            // Ignore delayed packets from a session that just ended
-            if (sessionTag != null) {
-              final endedAt = _endedSessionTags[sessionTag];
-              if (endedAt != null) {
-                if (DateTime.now().difference(endedAt).inSeconds <= 15) {
-                  return;
+              _lastTeacherBeaconTime = DateTime.now();
+
+              // Debounce proximity changes
+              _updateDebouncedProximity(ok);
+
+              // Detect finalization via BLE (works even without internet)
+              final bleFinalization =
+                  payload['finalizationOpen'] as bool? ?? false;
+              var finalizationChanged = false;
+              if (bleFinalization && !_finalizationOpen) {
+                _finalizationOpen = true;
+                finalizationChanged = true;
+                if (mounted && !_meetsThreshold) {
+                  _showNotEligibleDialog();
                 }
-                _endedSessionTags.remove(sessionTag);
+              } else if (!bleFinalization && _finalizationOpen) {
+                _finalizationOpen = false;
+                finalizationChanged = true;
               }
-            }
 
-            final seq = payload['seq'] as int?;
-            final switchedTag =
-                sessionTag != null &&
-                _activeSessionTag != null &&
-                sessionTag != _activeSessionTag;
-            final switchedLegacySeq =
-                seq != null &&
-                ((_totalBeaconReadings > 0 && seq < _totalBeaconReadings) ||
-                    (_biometricDone && seq == 0));
-            final switchedScope =
-                _lectureDetected &&
-                (_currentClassDivisionId != divId ||
-                    _currentClassBatchId != batchId);
-            final isRestartedSession =
-                switchedTag || switchedLegacySeq || switchedScope;
-
-            if (isRestartedSession) {
-              _resetStudentSessionState();
-            }
-
-            var shouldUpdateAdv = false;
-            if (!_lectureDetected) {
-              _lectureDetected = true;
-              shouldUpdateAdv = true;
-            }
-            if (sessionTag != null && _activeSessionTag != sessionTag) {
-              _activeSessionTag = sessionTag;
-              shouldUpdateAdv = true;
-            }
-            if (_currentClassDivisionId != divId ||
-                _currentClassBatchId != batchId) {
-              _currentClassDivisionId = divId;
-              _currentClassBatchId = batchId;
-              shouldUpdateAdv = true;
-            }
-
-            final rssi = device.rssi;
-            final ok = rssi > kRssiThreshold;
-
-            if (seq != null && seq > _totalBeaconReadings) {
-              _totalBeaconReadings = seq;
-              if (ok) {
-                _inRangeHits++;
-              }
-              shouldUpdateAdv = true;
-            }
-
-            if (shouldUpdateAdv) {
-              _updateStudentAdvertising();
-            }
-
-            _lastTeacherBeaconTime = DateTime.now();
-
-            // Debounce proximity changes
-            _updateDebouncedProximity(ok);
-
-            // Detect finalization via BLE (works even without internet)
-            final bleFinalization =
-                payload['finalizationOpen'] as bool? ?? false;
-            var finalizationChanged = false;
-            if (bleFinalization && !_finalizationOpen) {
-              _finalizationOpen = true;
-              finalizationChanged = true;
-              if (mounted && !_meetsThreshold) {
-                _showNotEligibleDialog();
-              }
-            } else if (!bleFinalization && _finalizationOpen) {
-              _finalizationOpen = false;
-              finalizationChanged = true;
-            }
-
-            // Reassemble full subject name from chunks (3| format) or legacy string
-            String? resolvedSubject;
-            final directSubject = payload['subject'] as String?;
-            if (directSubject != null && directSubject.isNotEmpty) {
-              resolvedSubject = directSubject;
-            } else {
-              final chunkIndex = payload['chunkIndex'] as int?;
-              final totalChunks = payload['totalChunks'] as int?;
-              final subjectChunk = payload['subjectChunk'] as String?;
-              if (chunkIndex != null &&
-                  totalChunks != null &&
-                  totalChunks > 0 &&
-                  subjectChunk != null) {
-                if (_subjectTotalChunks != totalChunks) {
-                  _subjectChunks.clear();
-                  _subjectTotalChunks = totalChunks;
-                }
-                _subjectChunks[chunkIndex] = subjectChunk;
-                if (_subjectChunks.length == totalChunks) {
-                  final buffer = StringBuffer();
-                  var complete = true;
-                  for (var i = 0; i < totalChunks; i++) {
-                    final part = _subjectChunks[i];
-                    if (part == null) {
-                      complete = false;
-                      break;
+              // Reassemble full subject name from chunks (3| format) or legacy string
+              String? resolvedSubject;
+              final directSubject = payload['subject'] as String?;
+              if (directSubject != null && directSubject.isNotEmpty) {
+                resolvedSubject = directSubject;
+              } else {
+                final chunkIndex = payload['chunkIndex'] as int?;
+                final totalChunks = payload['totalChunks'] as int?;
+                final subjectChunk = payload['subjectChunk'] as String?;
+                if (chunkIndex != null &&
+                    totalChunks != null &&
+                    totalChunks > 0 &&
+                    subjectChunk != null) {
+                  if (_subjectTotalChunks != totalChunks) {
+                    _subjectChunks.clear();
+                    _subjectTotalChunks = totalChunks;
+                  }
+                  _subjectChunks[chunkIndex] = subjectChunk;
+                  if (_subjectChunks.length == totalChunks) {
+                    final buffer = StringBuffer();
+                    var complete = true;
+                    for (var i = 0; i < totalChunks; i++) {
+                      final part = _subjectChunks[i];
+                      if (part == null) {
+                        complete = false;
+                        break;
+                      }
+                      buffer.write(part);
                     }
-                    buffer.write(part);
-                  }
-                  if (complete && buffer.isNotEmpty) {
-                    resolvedSubject = buffer.toString();
+                    if (complete && buffer.isNotEmpty) {
+                      resolvedSubject = buffer.toString();
+                    }
                   }
                 }
               }
-            }
 
-            final subjectChanged =
-                resolvedSubject != null && _subject != resolvedSubject;
-            if (mounted &&
-                (isRestartedSession ||
-                    shouldUpdateAdv ||
-                    finalizationChanged ||
-                    subjectChanged)) {
-              setState(() {
-                if (resolvedSubject != null) {
-                  _subject = resolvedSubject;
-                }
-              });
-            }
-          },
-          onError: (error) {
-            if (mounted) {
-              setState(() {
-                _scanning = false;
-                _scanError = 'Scan error: $error';
-              });
-              _scheduleScanRetry();
-            }
-          },
-          onDone: () {
-            if (mounted) {
-              setState(() {
-                _scanning = false;
-                _scanError = 'Scan ended. Retrying...';
-              });
-              _scheduleScanRetry();
-            }
-          },
-        );
+              final subjectChanged =
+                  resolvedSubject != null && _subject != resolvedSubject;
+              if (mounted &&
+                  (isRestartedSession ||
+                      shouldUpdateAdv ||
+                      finalizationChanged ||
+                      subjectChanged)) {
+                setState(() {
+                  if (resolvedSubject != null) {
+                    _subject = resolvedSubject;
+                  }
+                });
+              }
+            },
+            onError: (error) {
+              if (mounted) {
+                setState(() {
+                  _scanning = false;
+                  _scanError = 'Scan error: $error';
+                });
+                _scheduleScanRetry();
+              }
+            },
+            onDone: () {
+              if (mounted) {
+                setState(() {
+                  _scanning = false;
+                  _scanError = 'Scan ended. Retrying...';
+                });
+                _scheduleScanRetry();
+              }
+            },
+          );
 
-    // Periodically restart the scan every 7 seconds to bypass Android/ColorOS advertisement deduplication
-    // (Minimum 6-7 seconds is required to avoid triggering Android's scan throttle: max 5 starts per 30 seconds)
-    _scanCycleTimer = Timer.periodic(const Duration(seconds: 7), (_) {
-      if (!mounted) return;
+      // Periodically check for stale teacher beacons (> 20s silent); Android scan
+      // cycling runs inside scanAttendanceBeacons without interrupting GATT reads.
+      _scanCycleTimer = Timer.periodic(const Duration(seconds: 7), (_) {
+        if (!mounted) return;
 
-      // Reset active session and proximity if teacher beacon hasn't been heard for > 20s
-      if (_lastTeacherBeaconTime != null &&
-          DateTime.now().difference(_lastTeacherBeaconTime!) >
-              const Duration(seconds: 20)) {
-        setState(_resetStudentSessionState);
-        _updateStudentAdvertising();
-      }
-
-      if (_scanning && _bleStatus == BleStatus.ready) {
-        setState(() {
-          _scanning = false;
-        });
-        _startScan();
-      }
-    });
+        // Reset active session and proximity if teacher beacon hasn't been heard for > 20s
+        if (_lastTeacherBeaconTime != null &&
+            DateTime.now().difference(_lastTeacherBeaconTime!) >
+                const Duration(seconds: 20)) {
+          setState(_resetStudentSessionState);
+          _updateStudentAdvertising();
+        }
+      });
+    } finally {
+      _startingScan = false;
+    }
   }
 
   void _updateDebouncedProximity(bool newValue) {
@@ -4328,12 +4334,14 @@ class _StudentPageState extends State<StudentPage>
 
   Future<void> _logout() async {
     dismissCurrentAppNotice();
+    _scanGeneration++;
     _scanRetryTimer?.cancel();
     _scanCycleTimer?.cancel();
     _proximityDebounceTimer?.cancel();
-    _scanSub?.cancel();
+    await _scanSub?.cancel();
+    _scanSub = null;
     _bleStatusSub?.cancel();
-    _blePeripheral.stop();
+    await _blePeripheral.stop();
     FlutterForegroundTask.stopService();
     await widget.api.clearSession();
     if (!mounted) return;
@@ -5762,6 +5770,7 @@ class ApiClient {
 // ===========================================================================
 
 Future<bool> _ensureBlePermissions() async {
+  if (Platform.isIOS) return _requestIosBluetooth();
   if (Platform.isAndroid) {
     await Permission.notification.request();
     if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
@@ -5783,6 +5792,7 @@ Future<bool> _ensureBlePermissions() async {
 }
 
 Future<bool> _ensureBleAdvertisePermissions() async {
+  if (Platform.isIOS) return _requestIosBluetooth();
   if (Platform.isAndroid) {
     await Permission.notification.request();
     if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
@@ -5801,6 +5811,7 @@ Future<bool> _ensureBleAdvertisePermissions() async {
 }
 
 Future<bool> _ensureBleScanPermissions() async {
+  if (Platform.isIOS) return _requestIosBluetooth();
   if (Platform.isAndroid) {
     await Permission.notification.request();
     if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
@@ -5818,6 +5829,11 @@ Future<bool> _ensureBleScanPermissions() async {
 
   await Permission.locationWhenInUse.request();
   return true;
+}
+
+Future<bool> _requestIosBluetooth() async {
+  final status = await Permission.bluetooth.request();
+  return status.isGranted || status.isLimited;
 }
 
 Future<void> _ensureBluetoothEnabled() async {
@@ -6071,7 +6087,10 @@ List<int> encodeTeacherBeaconPayload({
 Map<String, dynamic>? decodeTeacherBeaconPayload(DiscoveredDevice device) {
   if (device.manufacturerData.isEmpty) return null;
   if (device.serviceUuids.isNotEmpty &&
-      !device.serviceUuids.contains(Uuid.parse(kTeacherServiceUuid))) {
+      !containsExpandedUuid(
+        device.serviceUuids,
+        Uuid.parse(kTeacherServiceUuid),
+      )) {
     return null;
   }
   try {
@@ -6203,7 +6222,10 @@ Map<String, dynamic>? extractStudentBeaconPayload(DiscoveredDevice device) {
   if (device.manufacturerData.isEmpty) return null;
 
   if (device.serviceUuids.isNotEmpty &&
-      device.serviceUuids.contains(Uuid.parse(kTeacherServiceUuid))) {
+      containsExpandedUuid(
+        device.serviceUuids,
+        Uuid.parse(kTeacherServiceUuid),
+      )) {
     return null;
   }
 

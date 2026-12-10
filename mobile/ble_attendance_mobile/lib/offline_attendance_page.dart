@@ -162,46 +162,57 @@ class _OfflineAttendanceDetailsPageState
           child: Divider(height: 1, thickness: 1, color: _kBorderHairline),
         ),
       ),
-      body: Column(
-        children: [
-          // ── Session Header info ──
-          Container(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            color: Colors.white,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
+      body: LayoutBuilder(
+        builder: (context, constraints) => Column(
+          children: [
+            // ── Session Header info ──
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: constraints.maxHeight * 0.62,
+              ),
+              child: SingleChildScrollView(
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                  color: Colors.white,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _kAmberSoft,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: _kAmberBorder),
+                            ),
+                            child: const Text(
+                              'Offline Record',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _kAmberWarning,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _formatDateTime(savedAt),
+                              textAlign: TextAlign.end,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: _kMutedSlate,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      decoration: BoxDecoration(
-                        color: _kAmberSoft,
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: _kAmberBorder),
-                      ),
-                      child: const Text(
-                        'Offline Record',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: _kAmberWarning,
-                        ),
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      _formatDateTime(savedAt),
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: _kMutedSlate,
-                      ),
-                    ),
-                  ],
-                ),
                 const SizedBox(height: 12),
                 // Summary counts (NO horizontal green bar)
                 Row(
@@ -295,7 +306,9 @@ class _OfflineAttendanceDetailsPageState
                     },
                   ),
                 ),
-              ],
+                  ],
+                ),
+              ),
             ),
           ),
           const Divider(height: 1, color: _kBorderHairline),
@@ -523,8 +536,9 @@ class _OfflineAttendanceDetailsPageState
                 ),
               ),
             ),
-        ],
-      ),
+            ],
+          ),
+        ),
     );
   }
 
@@ -546,26 +560,32 @@ class _OfflineAttendanceDetailsPageState
           children: [
             Icon(icon, size: 20, color: color),
             const SizedBox(width: 6),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '$count',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w800,
-                    color: color,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '$count',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: color,
+                    ),
                   ),
-                ),
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                    color: color.withAlpha(220),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: color.withAlpha(220),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ],
         ),
