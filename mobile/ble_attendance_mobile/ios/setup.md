@@ -1,7 +1,13 @@
 # iOS Setup Guide
 
-Everything you need to build and distribute the BLE Attendance app for iOS.
-All steps that require Xcode must be done on your macOS machine.
+The GitHub Actions [iOS build workflow](https://github.com/Smart-Attendance-Project/BLE_Attendance/actions/workflows/ios-build.yml)
+can build the app and capture its login screen on an iPhone simulator while you
+work from Linux. A successful run uploads `ios-launch.png`, an unsigned arm64
+device build in `iphoneos.tar.gz`, and an x86_64 simulator build in
+`iphonesimulator.tar.gz`. The current ML Kit dependency requires the Intel
+simulator architecture. Signing and distribution are separate from that check.
+
+The local Xcode and device distribution steps below use macOS.
 
 ---
 
@@ -200,15 +206,14 @@ Both must be granted for the app to function fully. If the user denies and wants
 
 ### Advertising payload
 
-Unlike Android where manufacturer data is used, on iOS the BLE payload is carried in **service data** (`CBAdvertisementDataServiceDataKey`). This is handled transparently in the app — Android devices scanning for the teacher/student will correctly receive it because `flutter_reactive_ble` exposes service data in `DiscoveredDevice.serviceData`.
+The current iOS peripheral channel passes the attendance payload as service
+data. Apple's peripheral advertising API supports the local name and service
+UUIDs, so this path needs a supported way to transfer the payload before
+cross-platform attendance can work. [Core Bluetooth peripheral guide](https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/PerformingCommonPeripheralRoleTasks/PerformingCommonPeripheralRoleTasks.html)
 
-Teacher and student devices are cross-compatible: an Android teacher can see an iOS student and vice versa.
-
-### Known iOS BLE limitation
-
-iOS limits advertising when the app is in the background to **service UUIDs only** — the service data payload may be dropped in the background peripheral role on some iOS versions. The central (scanning) role works fine in the background.
-
-In practice for this app: the teacher's phone should stay foregrounded during a session (they're looking at the dashboard anyway). Students scanning for the teacher beacon work fine in the background.
+The iPhone simulator can check the screens and app startup. Test over-the-air
+advertising, scanning, and background behavior on physical iOS and Android
+devices. [Apple Simulator hardware differences](https://help.apple.com/simulator/mac/current/en.lproj/devb0244142d.html)
 
 ---
 
