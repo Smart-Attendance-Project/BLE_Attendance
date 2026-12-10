@@ -50,6 +50,21 @@ class UserOut(BaseModel):
 class SessionCreateRequest(BaseModel):
     subject: str = Field(min_length=2, max_length=120)
     assignment_id: Optional[int] = None
+    starts_at: Optional[datetime] = None
+
+
+class OfflineDecisionIn(BaseModel):
+    student_id: str
+    is_present: bool = False
+    verified: Optional[bool] = None
+
+
+class OfflineSessionSyncRequest(BaseModel):
+    subject: str = Field(min_length=2, max_length=120)
+    assignment_id: int
+    starts_at: Optional[datetime] = None
+    ends_at: Optional[datetime] = None
+    decisions: list[OfflineDecisionIn] = Field(default_factory=list)
 
 
 class SessionOut(BaseModel):
@@ -64,6 +79,7 @@ class SessionOut(BaseModel):
     is_active: bool
     finalization_open: bool
     attendance_locked: bool = False
+    attendance_review_required: bool = False
     start_student_id: Optional[str] = None
     end_student_id: Optional[str] = None
     division_id: Optional[int] = None
@@ -86,7 +102,7 @@ class BatchDetectionItem(BaseModel):
 
 
 class BatchDetectionIn(BaseModel):
-    detections: list[BatchDetectionItem]
+    detections: list[BatchDetectionItem] = Field(max_length=200)
 
 
 # ── Attendance ────────────────────────────────────────────────────────────────
@@ -130,6 +146,7 @@ class SessionAttendanceSummary(BaseModel):
     total_students: int
     present_students: int
     records: list[AttendanceStudentSummary]
+    attendance_review_required: bool = False
 
 
 # ── Admin: Semester ───────────────────────────────────────────────────────────

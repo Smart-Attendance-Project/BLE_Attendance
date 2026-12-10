@@ -11,7 +11,27 @@ import java.io.FileInputStream
 val keyPropertiesFile = rootProject.file("key.properties")
 val keyProperties = Properties()
 if (keyPropertiesFile.exists()) {
-    keyProperties.load(FileInputStream(keyPropertiesFile))
+    FileInputStream(keyPropertiesFile).use { keyProperties.load(it) }
+}
+
+// Only use the release key when every required value is present.  Previously a
+// key.properties file with blank values (for example when CI secrets were not
+// configured) was still treated as valid and the build failed deep inside
+// packageRelease with a cryptic KeytoolException.
+val requiredSigningKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+val releaseStoreFilePath = keyProperties.getProperty("storeFile")
+val hasReleaseSigning =
+    keyPropertiesFile.exists() &&
+        requiredSigningKeys.all { !keyProperties.getProperty(it).isNullOrBlank() } &&
+        releaseStoreFilePath != null &&
+        file(releaseStoreFilePath).exists()
+
+if (!hasReleaseSigning) {
+    logger.warn(
+        "Release signing is not configured (missing key.properties or one of " +
+            "${requiredSigningKeys.joinToString()}); the release APK will be signed " +
+            "with the debug key."
+    )
 }
 
 android {
@@ -29,12 +49,15 @@ android {
     }
 
     signingConfigs {
-        if (keyPropertiesFile.exists()) {
+        if (hasReleaseSigning) {
             create("release") {
-                keyAlias = keyProperties["keyAlias"] as String
-                keyPassword = keyProperties["keyPassword"] as String
-                storeFile = file(keyProperties["storeFile"] as String)
-                storePassword = keyProperties["storePassword"] as String
+                storeFile = file(checkNotNull(releaseStoreFilePath))
+                storePassword = keyProperties.getProperty("storePassword")
+                keyAlias = keyProperties.getProperty("keyAlias")
+                keyPassword = keyProperties.getProperty("keyPassword")
+                keyProperties.getProperty("storeType")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { storeType = it }
             }
         }
     }
@@ -51,16 +74,16 @@ android {
     }
 
     // tflite_flutter loads models via memory-mapped I/O, which requires the
-    // .tflite file to be stored uncompressed in the APK.  Without this,
-    // Android's asset packager compresses it and the interpreter throws
-    // "unable to load asset" at runtime.
+    // model files (.tflite and .bin) to be stored uncompressed in the APK.
+    // Without this, Android's asset packager compresses them and the
+    // interpreter throws "unable to load asset" at runtime.
     androidResources {
-        noCompress += listOf("tflite")
+        noCompress += listOf("tflite", "bin")
     }
 
     buildTypes {
         release {
-            signingConfig = if (keyPropertiesFile.exists()) {
+            signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")

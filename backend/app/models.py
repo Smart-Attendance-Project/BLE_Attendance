@@ -3,8 +3,8 @@ from enum import Enum
 from uuid import uuid4
 
 from sqlalchemy import (
-    Boolean, Date, DateTime, Enum as SqlEnum, Float, ForeignKey,
-    Index, Integer, JSON, String, Time, UniqueConstraint,
+    Boolean, Date, DateTime, DDL, Enum as SqlEnum, Float, ForeignKey,
+    Index, Integer, JSON, String, Time, UniqueConstraint, event, false, func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -32,6 +32,14 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     face_embedding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     face_reg_timestamps: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class BrowserSession(Base):
+    __tablename__ = "browser_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class Semester(Base):
@@ -163,6 +171,7 @@ class Session(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     finalization_open: Mapped[bool] = mapped_column(Boolean, default=False)
     attendance_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    attendance_review_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     detections: Mapped[list["Detection"]] = relationship(back_populates="session")
     assignment: Mapped["TeacherAssignment | None"] = relationship()
@@ -207,4 +216,62 @@ class Attendance(Base):
     __table_args__ = (
         UniqueConstraint("session_id", "student_user_id", name="uq_attendance_session_student"),
         Index("idx_attendance_session", "session_id"),
+    )
+
+
+class ApiRateBucket(Base):
+    """A fixed-window quota shared by all API workers."""
+    __tablename__ = "api_rate_buckets"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer)
+    quota: Mapped[int] = mapped_column(Integer)
+    window_end: Mapped[int] = mapped_column(Integer, index=True)
+
+
+class AuditEvent(Base):
+    __tablename__ = "security_audit_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    request_id: Mapped[str] = mapped_column(String(32), index=True)
+    actor_id: Mapped[str | None] = mapped_column(String(36))
+    actor_role: Mapped[str | None] = mapped_column(String(16))
+    action: Mapped[str] = mapped_column(String(40))
+    target_id: Mapped[str] = mapped_column(String(64), index=True)
+    session_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    outcome: Mapped[str] = mapped_column(String(12))
+    network_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    details: Mapped[dict] = mapped_column(JSON)
+
+    __table_args__ = (Index("idx_audit_action_time", "action", "occurred_at"),)
+
+
+event.listen(
+    AuditEvent.__table__, "after_create",
+    DDL("""
+        CREATE OR REPLACE FUNCTION reject_security_audit_change()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            RAISE EXCEPTION 'Security audit events are append-only';
+        END;
+        $$;
+    """).execute_if(dialect="postgresql"),
+)
+event.listen(
+    AuditEvent.__table__, "after_create",
+    DDL("""
+        CREATE TRIGGER security_audit_append_only
+        BEFORE UPDATE OR DELETE OR TRUNCATE ON security_audit_events
+        FOR EACH STATEMENT EXECUTE FUNCTION reject_security_audit_change();
+    """).execute_if(dialect="postgresql"),
+)
+for operation in ("UPDATE", "DELETE"):
+    event.listen(
+        AuditEvent.__table__, "after_create",
+        DDL(f"""
+            CREATE TRIGGER security_audit_no_{operation.lower()}
+            BEFORE {operation} ON security_audit_events
+            BEGIN SELECT RAISE(ABORT, 'Security audit events are append-only'); END;
+        """).execute_if(dialect="sqlite"),
     )

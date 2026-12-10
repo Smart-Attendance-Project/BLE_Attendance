@@ -1,6 +1,7 @@
 import io
 import secrets
 import math
+from collections import Counter
 from datetime import datetime, date, timezone, timedelta
 import re
 
@@ -11,20 +12,34 @@ def _now_ist() -> datetime:
     return datetime.now(tz=IST)
 
 
+def _to_naive_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def _is_set(val) -> bool:
     return val is not None and not hasattr(val, "default")
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy import inspect, text, and_, desc, func, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.abuse import (
+    Limit, SecurityRequestMiddleware, audit_event, audit_override, audit_request_id,
+    enforce_limits, limit_detections, limit_login, login_target,
+)
 from app.auth import (
     authenticate_user, create_access_token, get_current_user,
     hash_password, require_role, require_admin, require_super_admin,
-    verify_password,
+    verify_password, browser_cookie_name, create_browser_session,
+    require_web_origin, revoke_browser_session,
 )
+from app.config import settings
 from app.database import Base, engine, get_db
 from app.models import (
     Attendance, Batch, Branch, Detection, Division, DivisionStudent,
@@ -36,21 +51,29 @@ from app.schemas import (
     AttendanceOverrideIn, AttendanceStudentSummary, BatchDetectionIn,
     BatchIn, BatchOut, BranchIn, BranchOut, CreateAdminIn, CreateStudentIn,
     CreateTeacherIn, DetectionIn, DivisionIn, DivisionOut, DivisionStudentIn,
-    LoginRequest, RegisterRequest, ScheduleSlotIn, ScheduleSlotOut,
+    LoginRequest, OfflineSessionSyncRequest, RegisterRequest, ScheduleSlotIn, ScheduleSlotOut,
     SemesterIn, SemesterOut, SessionAttendanceSummary, SessionCreateRequest,
     SessionOut, SubjectIn, SubjectOut, TokenResponse, UserOut,
 )
-from app.services import compute_presence_ratio, upsert_attendance
+from app.services import record_student_observation
 
 app = FastAPI(title="BLE Attendance API")
+app.add_middleware(SecurityRequestMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.allowed_web_origins,
+    allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+@app.middleware("http")
+async def prevent_browser_session_caching(request: Request, call_next):
+    response = await call_next(request)
+    if browser_cookie_name() in request.cookies or request.url.path.startswith("/auth/web/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 STUDENT_ID_PATTERN = re.compile(r"^(?:\d{2}[A-Z]{2,5}\d{3}|D\d{2}[A-Z]{2,5}\d{3})$")
 
@@ -81,6 +104,19 @@ def _run_migrations(engine):
                 conn.execute(text("ALTER TABLE sessions ADD COLUMN assignment_id INTEGER REFERENCES teacher_assignments(id)"))
             if "attendance_locked" not in cols:
                 conn.execute(text("ALTER TABLE sessions ADD COLUMN attendance_locked BOOLEAN DEFAULT FALSE"))
+            if "attendance_review_required" not in cols:
+                conn.execute(text(
+                    "ALTER TABLE sessions ADD COLUMN attendance_review_required BOOLEAN NOT NULL DEFAULT FALSE"
+                ))
+                conn.execute(text(
+                    "UPDATE sessions SET attendance_review_required = TRUE "
+                    "WHERE is_active AND NOT COALESCE(attendance_locked, FALSE)"
+                ))
+                conn.execute(text(
+                    "UPDATE attendance SET is_present = FALSE, overridden_by_teacher = FALSE, override_reason = NULL "
+                    "WHERE session_id IN (SELECT id FROM sessions WHERE attendance_review_required) "
+                    "AND NOT COALESCE(overridden_by_teacher, FALSE)"
+                ))
         if "users" in tables:
             cols = {c["name"] for c in inspector.get_columns("users")}
             if "admin_id" not in cols:
@@ -135,11 +171,22 @@ def register_user(payload: RegisterRequest, db: Session = Depends(get_db)):
                    student_id=user.student_id, teacher_id=user.teacher_id)
 
 
-@app.post("/auth/login", response_model=TokenResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)):
-    user = authenticate_user(db, payload.identifier, payload.password)
+def _authenticate_with_audit(db: Session, request: Request | None, identifier: str, password: str) -> User:
+    """Rate-limit, authenticate, and audit a login attempt."""
+    limit_login(db, request, identifier)
+    user = authenticate_user(db, identifier, password)
+    target = login_target(identifier)
     if user is None:
+        audit_event(db, request, "login", target_id=target, outcome="denied")
+        db.commit()
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    audit_event(db, request, "login", target_id=target, actor=user)
+    return user
+
+
+@app.post("/auth/login", response_model=TokenResponse)
+def login(payload: LoginRequest, db: Session = Depends(get_db), request: Request = None):
+    user = _authenticate_with_audit(db, request, payload.identifier, payload.password)
     token = create_access_token(subject=user.id)
     # For students, include their enrolled division IDs so the mobile app
     # can filter BLE beacons locally without further server calls.
@@ -155,9 +202,23 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
             {"division_id": division_id, "batch_id": batch_id}
             for division_id, batch_id in rows
         ]
-    return TokenResponse(access_token=token, role=user.role,
-                         full_name=user.full_name, user_id=user.id,
-                         division_ids=div_ids, enrollments=enrollments)
+    result = TokenResponse(
+        access_token=token, role=user.role, full_name=user.full_name, user_id=user.id,
+        division_ids=div_ids, enrollments=enrollments,
+    )
+    db.commit()
+    return result
+
+
+@app.post("/auth/web/login", status_code=204, dependencies=[Depends(require_web_origin)])
+def browser_login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    user = _authenticate_with_audit(db, request, payload.identifier, payload.password)
+    create_browser_session(db, user, request, response)
+
+
+@app.post("/auth/web/logout", status_code=204, dependencies=[Depends(require_web_origin)])
+def browser_logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    revoke_browser_session(db, request, response)
 
 
 @app.get("/auth/me", response_model=UserOut)
@@ -234,10 +295,14 @@ def register_face(
     payload: dict,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    request: Request = None,
 ):
     """Save face embedding to DB. Called on first registration."""
+    enforce_limits(db, Limit(("face-register", user.id), 6, 600))
     embedding = payload.get("embedding")
     if not embedding or not isinstance(embedding, list):
+        audit_event(db, request, "face.register", target_id=user.id, actor=user, outcome="denied")
+        db.commit()
         raise HTTPException(status_code=422, detail="embedding must be a list of floats")
 
     from sqlalchemy.orm.attributes import flag_modified
@@ -249,18 +314,27 @@ def register_face(
     user.face_reg_timestamps = updated_timestamps
     flag_modified(user, "face_reg_timestamps")
     flag_modified(user, "face_embedding")
+    audit_event(db, request, "face.register", target_id=user.id, actor=user)
     db.commit()
     return {"message": "Face registered", "face_registered": True}
 
 
 @app.get("/auth/face-profile")
 def get_face_profile(
+    db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    request: Request = None,
 ):
     """Return saved face embedding for syncing to device."""
-    if not user.face_embedding:
+    enforce_limits(db, Limit(("face-read", user.id), 30, 60))
+    embedding = user.face_embedding
+    audit_event(
+        db, request, "face.read", target_id=user.id, actor=user, outcome="allowed" if embedding else "missing",
+    )
+    db.commit()
+    if not embedding:
         raise HTTPException(status_code=404, detail="No face profile registered")
-    return {"embedding": user.face_embedding, "face_registered": True}
+    return {"embedding": embedding, "face_registered": True}
 
 
 @app.post("/auth/re-register-face")
@@ -268,10 +342,14 @@ def re_register_face(
     payload: dict,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    request: Request = None,
 ):
     """Re-register face. Verifies similarity against the primary embedding and appends it."""
+    enforce_limits(db, Limit(("face-register", user.id), 6, 600))
     embedding = payload.get("embedding")
     if not embedding or not isinstance(embedding, list):
+        audit_event(db, request, "face.re-register", target_id=user.id, actor=user, outcome="denied")
+        db.commit()
         raise HTTPException(status_code=422, detail="embedding must be a list of floats")
 
     from sqlalchemy.orm.attributes import flag_modified
@@ -288,11 +366,15 @@ def re_register_face(
 
         primary = existing_list[0]
         if len(primary) != len(embedding):
+            audit_event(db, request, "face.re-register", target_id=user.id, actor=user, outcome="denied")
+            db.commit()
             raise HTTPException(status_code=422, detail="Invalid embedding dimensions")
         
         dist = math.sqrt(sum((a - b) ** 2 for a, b in zip(primary, embedding)))
         # 0.85 matches defaultThreshold in face_recognizer.dart
         if dist >= 0.85:
+            audit_event(db, request, "face.re-register", target_id=user.id, actor=user, outcome="denied")
+            db.commit()
             raise HTTPException(
                 status_code=400,
                 detail="Face does not match original profile."
@@ -308,6 +390,7 @@ def re_register_face(
 
     user.face_reg_timestamps = updated_timestamps
     flag_modified(user, "face_reg_timestamps")
+    audit_event(db, request, "face.re-register", target_id=user.id, actor=user)
     db.commit()
     return {"message": "Face re-registered", "face_registered": True}
 
@@ -333,8 +416,10 @@ def start_session(payload: SessionCreateRequest, db: Session = Depends(get_db),
             db.commit()
         else:
             raise HTTPException(status_code=409, detail="A session is already active")
+    starts_at = _to_naive_utc(payload.starts_at) or datetime.utcnow()
     session = LectureSession(subject=payload.subject, teacher_user_id=teacher.id,
-                             token=secrets.token_hex(8), assignment_id=payload.assignment_id)
+                             token=secrets.token_hex(8), assignment_id=payload.assignment_id,
+                             starts_at=starts_at, attendance_review_required=True)
     db.add(session)
     db.commit()
     db.refresh(session)
@@ -342,12 +427,13 @@ def start_session(payload: SessionCreateRequest, db: Session = Depends(get_db),
 
 
 @app.post("/sessions/{session_id}/end", response_model=SessionOut)
-def end_session(session_id: str, db: Session = Depends(get_db),
+def end_session(session_id: str, ends_at: datetime | None = None,
+                db: Session = Depends(get_db),
                 teacher: User = Depends(require_role(UserRole.teacher))):
-    session = _get_own_session(db, session_id, teacher.id)
+    session = _get_own_session(db, session_id, teacher.id, lock=True)
     session.is_active = False
     session.finalization_open = False
-    session.ends_at = datetime.utcnow()
+    session.ends_at = _to_naive_utc(ends_at) or datetime.utcnow()
     db.commit()
     db.refresh(session)
     return _session_out(session)
@@ -388,7 +474,7 @@ def get_active_session(db: Session = Depends(get_db), current_user: User = Depen
 @app.post("/teacher/sessions/{session_id}/open-finalization", response_model=SessionOut)
 def open_finalization(session_id: str, db: Session = Depends(get_db),
                       teacher: User = Depends(require_role(UserRole.teacher))):
-    session = _get_own_session(db, session_id, teacher.id)
+    session = _get_own_session(db, session_id, teacher.id, lock=True)
     if not session.is_active:
         raise HTTPException(status_code=409, detail="Session already ended")
     session.finalization_open = True
@@ -402,6 +488,7 @@ def open_finalization(session_id: str, db: Session = Depends(get_db),
 @app.post("/detections")
 def submit_detection(payload: DetectionIn, db: Session = Depends(get_db),
                      student: User = Depends(require_role(UserRole.student))):
+    limit_detections(db, student.id, Counter({payload.session_id: 1}), batch=False)
     session = db.get(LectureSession, payload.session_id)
     if session is None or not session.is_active:
         raise HTTPException(status_code=404, detail="Active session not found")
@@ -416,6 +503,8 @@ def submit_detection(payload: DetectionIn, db: Session = Depends(get_db),
 @app.post("/detections/batch")
 def submit_detection_batch(payload: BatchDetectionIn, db: Session = Depends(get_db),
                            teacher: User = Depends(require_role(UserRole.teacher))):
+    session_counts = Counter(item.session_id for item in payload.detections)
+    limit_detections(db, teacher.id, session_counts, batch=True)
     recorded = 0
     for item in payload.detections:
         session = db.get(LectureSession, item.session_id)
@@ -446,16 +535,22 @@ def submit_detection_batch(payload: BatchDetectionIn, db: Session = Depends(get_
 
 @app.post("/attendance/finalize", response_model=AttendanceOut)
 def finalize_attendance(payload: AttendanceFinalizeIn, db: Session = Depends(get_db),
-                        student: User = Depends(require_role(UserRole.student))):
-    session = db.get(LectureSession, payload.session_id)
+                        student: User = Depends(require_role(UserRole.student)), request: Request = None):
+    enforce_limits(
+        db, Limit(("finalize-account", student.id), 12, 60),
+        Limit(("finalize-session", student.id, payload.session_id), 4, 60),
+    )
+    session = db.get(LectureSession, payload.session_id, with_for_update=True)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     if not _student_is_in_session(db, student.id, session):
         raise HTTPException(status_code=403, detail="Student is not enrolled in this class")
-    if not session.finalization_open:
+    if session.attendance_locked or not session.finalization_open:
         raise HTTPException(status_code=409, detail="Finalization not open")
-    att = upsert_attendance(db=db, session_id=payload.session_id,
-                            student_user_id=student.id, biometric_verified=payload.biometric_verified)
+    audit_event(
+        db, request, "attendance.finalize", target_id=student.id, actor=student, session_id=payload.session_id,
+    )
+    att = record_student_observation(db, session.id, student.id, payload.biometric_verified)
     return AttendanceOut(session_id=att.session_id, student_user_id=att.student_user_id,
                          presence_ratio=att.presence_ratio, is_present=att.is_present,
                          biometric_verified=att.biometric_verified)
@@ -473,8 +568,8 @@ def get_attendance_summary(session_id: str, db: Session = Depends(get_db),
 @app.post("/teacher/sessions/{session_id}/attendance/override", response_model=AttendanceOut)
 def override_attendance(session_id: str, payload: AttendanceOverrideIn,
                         db: Session = Depends(get_db),
-                        teacher: User = Depends(require_role(UserRole.teacher))):
-    session = _get_own_session(db, session_id, teacher.id)
+                        teacher: User = Depends(require_role(UserRole.teacher)), request: Request = None):
+    session = _get_own_session(db, session_id, teacher.id, lock=True)
     if session.attendance_locked:
         raise HTTPException(status_code=409, detail="Attendance is locked")
     student = db.get(User, payload.student_user_id)
@@ -485,6 +580,9 @@ def override_attendance(session_id: str, payload: AttendanceOverrideIn,
     att = db.scalar(select(Attendance).where(
         and_(Attendance.session_id == session_id, Attendance.student_user_id == payload.student_user_id)
     ))
+    audit_override(
+        db, request, teacher, session_id, student.id, att.is_present if att else None, payload.is_present, payload.reason,
+    )
     if att is None:
         att = Attendance(session_id=session_id, student_user_id=payload.student_user_id,
                          presence_ratio=0.0, biometric_verified=False)
@@ -501,8 +599,16 @@ def override_attendance(session_id: str, payload: AttendanceOverrideIn,
 
 @app.post("/teacher/sessions/{session_id}/lock")
 def lock_attendance(session_id: str, db: Session = Depends(get_db),
-                    teacher: User = Depends(require_role(UserRole.teacher))):
-    session = _get_own_session(db, session_id, teacher.id)
+                    teacher: User = Depends(require_role(UserRole.teacher)), request: Request = None):
+    session = _get_own_session(db, session_id, teacher.id, lock=True)
+    if session.attendance_review_required and (
+        session.is_active or any(not row.overridden_by_teacher for row in _build_summary(db, session).records)
+    ):
+        raise HTTPException(status_code=409, detail="End the session and review all students before locking")
+    audit_event(
+        db, request, "attendance.lock", target_id=session_id, actor=teacher, session_id=session_id,
+        details={"was_locked": bool(session.attendance_locked)},
+    )
     session.attendance_locked = True
     db.commit()
     return {"message": "Attendance locked"}
@@ -641,12 +747,21 @@ def export_attendance_range(
     # Batch-fetch all attendance records for these sessions in 1 query
     session_ids = [s.id for s in sessions]
     att_map = {}
+    unreviewed_session_ids: set[str] = set()
     if session_ids:
         all_att = db.execute(
             select(Attendance).where(Attendance.session_id.in_(session_ids))
         ).scalars().all()
         for a in all_att:
             att_map[(a.session_id, a.student_user_id)] = a.is_present
+            if not a.overridden_by_teacher:
+                unreviewed_session_ids.add(a.session_id)
+
+    if any(
+        s.attendance_review_required and not s.attendance_locked and s.id in unreviewed_session_ids
+        for s in sessions
+    ):
+        raise HTTPException(status_code=409, detail="Review and lock attendance for every session in the export range")
 
     wb = Workbook()
     ws = wb.active
@@ -1038,8 +1153,9 @@ def assign_student_to_division(payload: DivisionStudentIn, db: Session = Depends
 
 @app.post("/admin/sessions/{session_id}/attendance/override", response_model=AttendanceOut)
 def admin_override_attendance(session_id: str, payload: AttendanceOverrideIn,
-                               db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    session = db.get(LectureSession, session_id)
+                               db: Session = Depends(get_db), admin: User = Depends(require_admin),
+                               request: Request = None):
+    session = db.get(LectureSession, session_id, with_for_update=True)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     if session.attendance_locked:
@@ -1052,6 +1168,9 @@ def admin_override_attendance(session_id: str, payload: AttendanceOverrideIn,
     att = db.scalar(select(Attendance).where(
         and_(Attendance.session_id == session_id, Attendance.student_user_id == payload.student_user_id)
     ))
+    audit_override(
+        db, request, admin, session_id, student.id, att.is_present if att else None, payload.is_present, payload.reason,
+    )
     if att is None:
         att = Attendance(session_id=session_id, student_user_id=payload.student_user_id,
                          presence_ratio=0.0, biometric_verified=False)
@@ -1066,29 +1185,35 @@ def admin_override_attendance(session_id: str, payload: AttendanceOverrideIn,
                          biometric_verified=att.biometric_verified)
 
 
-@app.post("/teacher/sessions/{session_id}/attendance/batch-submit")
-def batch_submit_attendance(
-    session_id: str,
+def _apply_batch_attendance_decisions(
+    db: Session,
+    session: LectureSession,
     payload: list[dict],
-    db: Session = Depends(get_db),
-    teacher: User = Depends(require_role(UserRole.teacher)),
-):
-    """Teacher phone submits final P/A list in one call at session end."""
-    session = _get_own_session(db, session_id, teacher.id)
-    if session.attendance_locked:
-        raise HTTPException(status_code=409, detail="Attendance is locked")
-
-    student_ids = [item["student_id"] for item in payload if isinstance(item, dict) and "student_id" in item]
+    *,
+    override_reason: str,
+    request: Request | None = None,
+    actor: User | None = None,
+) -> int:
+    """Persist final attendance decisions for enrolled students in one session."""
+    student_ids = [
+        item["student_id"]
+        for item in payload
+        if isinstance(item, dict) and isinstance(item.get("student_id"), str) and item.get("student_id")
+    ]
     if not student_ids:
-        return {"message": "0 attendance records saved"}
+        return 0
 
-    # 1. Fetch all matching students in one query
-    students = db.execute(select(User).where(User.student_id.in_(student_ids))).scalars().all()
+    students = db.execute(
+        select(User).where(User.student_id.in_(student_ids), User.role == UserRole.student)
+    ).scalars().all()
     user_map = {u.student_id: u for u in students}
 
-    # 2. Check enrollment in one query
-    assignment = session.assignment
-    enrolled_user_ids = set()
+    assignment = session.assignment or (
+        db.get(TeacherAssignment, session.assignment_id)
+        if session.assignment_id is not None
+        else None
+    )
+    enrolled_user_ids: set[str] = set()
     if assignment:
         enrolled_q = select(DivisionStudent.student_user_id).where(
             DivisionStudent.division_id == assignment.division_id
@@ -1097,39 +1222,142 @@ def batch_submit_attendance(
             enrolled_q = enrolled_q.where(DivisionStudent.batch_id == assignment.batch_id)
         enrolled_user_ids = set(db.execute(enrolled_q).scalars().all())
 
-    # 3. Fetch all existing attendance records in one query
     existing_att = {
         att.student_user_id: att
-        for att in db.execute(select(Attendance).where(Attendance.session_id == session_id)).scalars().all()
+        for att in db.execute(select(Attendance).where(Attendance.session_id == session.id)).scalars().all()
     }
 
     updated = 0
+    request_id = audit_request_id(request) if actor is not None else None
     for item in payload:
-        s_id = item.get("student_id")
-        user = user_map.get(s_id)
-        if not user:
+        if not isinstance(item, dict):
             continue
-        if assignment and user.id not in enrolled_user_ids:
+        s_id = item.get("student_id")
+        if not isinstance(s_id, str):
+            continue
+        user = user_map.get(s_id)
+        if not user or (assignment and user.id not in enrolled_user_ids):
             continue
 
         att = existing_att.get(user.id)
+        is_pres = bool(item.get("is_present", False))
+        if actor is not None:
+            audit_override(
+                db, request, actor, session.id, user.id,
+                att.is_present if att else None, is_pres, override_reason,
+                request_id=request_id,
+            )
         if att is None:
             att = Attendance(
-                session_id=session_id, student_user_id=user.id,
-                presence_ratio=0.0, biometric_verified=False,
+                session_id=session.id,
+                student_user_id=user.id,
+                presence_ratio=0.0,
+                biometric_verified=False,
             )
             db.add(att)
             existing_att[user.id] = att
 
-        is_pres = bool(item.get("is_present", False))
+        if "verified" in item and item["verified"] is not None:
+            att.biometric_verified = bool(item["verified"])
         att.is_present = is_pres
         att.presence_ratio = 1.0 if is_pres else 0.0
         att.overridden_by_teacher = True
-        att.override_reason = "BLE batch submit"
+        att.override_reason = override_reason
         updated += 1
+    return updated
 
+
+@app.post("/teacher/sessions/{session_id}/attendance/batch-submit")
+def batch_submit_attendance(
+    session_id: str,
+    payload: list[dict],
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_role(UserRole.teacher)),
+    request: Request = None,
+):
+    """Teacher phone submits final P/A list in one call at session end."""
+    session = _get_own_session(db, session_id, teacher.id, lock=True)
+    if session.attendance_locked:
+        raise HTTPException(status_code=409, detail="Attendance is locked")
+
+    updated = _apply_batch_attendance_decisions(
+        db,
+        session,
+        payload,
+        override_reason="BLE batch submit",
+        request=request,
+        actor=teacher,
+    )
     db.commit()
     return {"message": f"{updated} attendance records saved"}
+
+
+@app.post("/teacher/sessions/offline-sync", response_model=SessionOut)
+def offline_sync_session(
+    payload: OfflineSessionSyncRequest,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_role(UserRole.teacher)),
+    request: Request = None,
+):
+    """Atomically store an ended offline session (is_active=False) and its attendance."""
+    assignment = db.get(TeacherAssignment, payload.assignment_id)
+    if not assignment or assignment.teacher_user_id != teacher.id:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+
+    starts_at = _to_naive_utc(payload.starts_at) or datetime.utcnow()
+    ends_at = _to_naive_utc(payload.ends_at) or datetime.utcnow()
+    if ends_at < starts_at:
+        ends_at = starts_at
+
+    session = None
+    if payload.starts_at is not None:
+        session = db.scalar(
+            select(LectureSession).where(
+                and_(
+                    LectureSession.teacher_user_id == teacher.id,
+                    LectureSession.assignment_id == payload.assignment_id,
+                    LectureSession.starts_at == starts_at,
+                    LectureSession.is_active.is_(False),
+                )
+            )
+        )
+
+    if session is not None:
+        if session.attendance_locked:
+            raise HTTPException(status_code=409, detail="Attendance is locked")
+        session.subject = payload.subject
+        session.ends_at = ends_at
+    else:
+        session = LectureSession(
+            subject=payload.subject,
+            teacher_user_id=teacher.id,
+            token=secrets.token_hex(8),
+            assignment_id=payload.assignment_id,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            is_active=False,
+            finalization_open=False,
+        )
+        db.add(session)
+        db.flush()
+
+    decisions = [
+        d.model_dump() if hasattr(d, "model_dump") else dict(d)
+        for d in payload.decisions
+    ]
+    if decisions:
+        _apply_batch_attendance_decisions(
+            db,
+            session,
+            decisions,
+            override_reason="BLE offline batch submit",
+            request=request,
+            actor=teacher,
+        )
+
+    db.commit()
+    db.refresh(session)
+    return _session_out(session)
 
 
 @app.get("/teacher/me/schedule/today/slots")
@@ -1156,9 +1384,32 @@ def teacher_today_slots_mobile(db: Session = Depends(get_db),
             )
         ).order_by(ScheduleSlot.time_start)
     ).scalars().all()
+    div_ids = {slot.assignment.division_id for slot in slots if slot.assignment}
+    div_students: dict[int, list[tuple[str, str, int | None]]] = {}
+    if div_ids:
+        ds_rows = db.execute(
+            select(
+                DivisionStudent.division_id,
+                DivisionStudent.batch_id,
+                User.student_id,
+                User.full_name,
+            )
+            .join(User, DivisionStudent.student_user_id == User.id)
+            .where(DivisionStudent.division_id.in_(div_ids))
+            .order_by(User.student_id)
+        ).all()
+        for div_id, batch_id, sid, fname in ds_rows:
+            if sid:
+                div_students.setdefault(div_id, []).append((sid, fname, batch_id))
+
     result = []
     for slot in slots:
         a = slot.assignment
+        roster = [
+            {"student_id": sid, "student_name": fname}
+            for sid, fname, b_id in div_students.get(a.division_id, [])
+            if a.batch_id is None or b_id == a.batch_id
+        ]
         result.append({
             "slot_id": slot.id,
             "assignment_id": slot.assignment_id,
@@ -1174,23 +1425,27 @@ def teacher_today_slots_mobile(db: Session = Depends(get_db),
             "subject_type": a.subject.subject_type if a.subject else "lecture",
             "start_student_id": a.division.start_student_id if a.division else None,
             "end_student_id": a.division.end_student_id if a.division else None,
+            "roster": roster,
         })
     return result
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _get_own_session(db, session_id, teacher_id):
-    session = db.execute(
+def _get_own_session(db, session_id, teacher_id, *, lock=False):
+    query = (
         select(LectureSession)
         .options(
             joinedload(LectureSession.assignment).joinedload(TeacherAssignment.subject),
             joinedload(LectureSession.assignment).joinedload(TeacherAssignment.division),
             joinedload(LectureSession.assignment).joinedload(TeacherAssignment.batch),
         )
-        .where(LectureSession.id == session_id)
-    ).scalars().first()
-    if not session or session.teacher_user_id != teacher_id:
+        .where(LectureSession.id == session_id, LectureSession.teacher_user_id == teacher_id)
+    )
+    if lock:
+        query = query.with_for_update(of=LectureSession)
+    session = db.scalars(query).first()
+    if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     return session
 
@@ -1229,6 +1484,7 @@ def _session_out(s: LectureSession) -> SessionOut:
                       starts_at=s.starts_at, ends_at=s.ends_at, is_active=s.is_active,
                       finalization_open=s.finalization_open,
                       attendance_locked=s.attendance_locked or False,
+                      attendance_review_required=s.attendance_review_required,
                       start_student_id=start_student_id,
                       end_student_id=end_student_id,
                       division_id=division_id,
@@ -1304,6 +1560,7 @@ def _build_summary(db, session: LectureSession) -> SessionAttendanceSummary:
             session_id=session.id, subject=session.subject,
             starts_at=session.starts_at, ends_at=session.ends_at,
             total_students=0, present_students=0, records=[],
+            attendance_review_required=session.attendance_review_required,
         )
 
     # Pre-calculate 30-second elapsed windows once
@@ -1347,8 +1604,9 @@ def _build_summary(db, session: LectureSession) -> SessionAttendanceSummary:
             if overridden:
                 # Teacher manually set the status – respect it
                 ratio, is_present = att.presence_ratio, att.is_present
+            elif session.attendance_review_required:
+                ratio, is_present = max(ratio, att.presence_ratio or 0.0), False
             else:
-                # Both BLE proximity AND biometric are required
                 is_present = (ratio >= 0.75) and bio
 
         if is_present:
@@ -1363,4 +1621,5 @@ def _build_summary(db, session: LectureSession) -> SessionAttendanceSummary:
     return SessionAttendanceSummary(session_id=session.id, subject=session.subject,
                                     starts_at=session.starts_at, ends_at=session.ends_at,
                                     total_students=len(records), present_students=present,
-                                    records=records)
+                                    records=records,
+                                    attendance_review_required=session.attendance_review_required)
