@@ -5707,7 +5707,22 @@ class _ShimmerBarState extends State<_ShimmerBar>
 // ===========================================================================
 
 class ApiClient {
-  ApiClient();
+  ApiClient({void Function()? onUnauthorized}) : _onUnauthorized = onUnauthorized {
+    _dio.interceptors.add(
+      InterceptorsWrapper(
+        onError: (DioException error, ErrorInterceptorHandler handler) async {
+          if (error.response?.statusCode == 401 &&
+              error.requestOptions.headers.containsKey('Authorization')) {
+            await clearSession();
+            _onUnauthorized?.call();
+          }
+          handler.next(error);
+        },
+      ),
+    );
+  }
+
+  final void Function()? _onUnauthorized;
 
   final Dio _dio = Dio(
     BaseOptions(

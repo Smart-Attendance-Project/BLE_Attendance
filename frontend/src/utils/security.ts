@@ -71,6 +71,9 @@ export function extractErrorMessage(
 }
 
 export function sanitizeDownloadFilename(raw: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/\.{2,}/g, "_")
+    .replace(/^[._]+/, "");
   return cleaned.length > 0 ? cleaned : "download";
 }

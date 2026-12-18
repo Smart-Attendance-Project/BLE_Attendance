@@ -150,6 +150,8 @@ jobs:
           mv mobile/ble_attendance_mobile/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \
              ble_attendance-arm32-${{ steps.version.outputs.tag }}.apk
 
+          sha256sum ble_attendance-*.apk > SHA256SUMS.txt
+
       # ── Create GitHub Release and upload APKs ─────────────────────
       - name: Create Release and upload APKs
         uses: softprops/action-gh-release@v2
@@ -167,10 +169,12 @@ jobs:
             |------|-------------|
             | `ble_attendance-arm64-*.apk` | arm64-v8a — modern phones (recommended) |
             | `ble_attendance-arm32-*.apk` | armeabi-v7a — older/32-bit phones |
+            | `SHA256SUMS.txt` | Verifiable SHA-256 checksums for all release APKs |
 
           files: |
             ble_attendance-arm64-${{ steps.version.outputs.tag }}.apk
             ble_attendance-arm32-${{ steps.version.outputs.tag }}.apk
+            SHA256SUMS.txt
 
           fail_on_unmatched_files: true
         env:

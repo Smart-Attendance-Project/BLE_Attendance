@@ -348,3 +348,81 @@ def test_body_size_limits_and_register_rate_limit(sec_client):
         },
     )
     assert rate_limited.status_code == 429
+
+
+def test_direct_stale_session_closure_and_admin_validation(sec_client):
+    client, engine, ids = sec_client
+    teacher_headers = {"Authorization": f"Bearer {create_access_token('teacher-1')}"}
+    student_headers = {"Authorization": f"Bearer {create_access_token('student-1')}"}
+    admin_headers = {"Authorization": f"Bearer {create_access_token('admin-1')}"}
+
+    with Session(engine) as db:
+        db.add(
+            LectureSession(
+                id="stale-direct-sess",
+                subject="OldDirect",
+                teacher_user_id="teacher-1",
+                assignment_id=ids["assignment_id"],
+                token="bead111122223333",
+                starts_at=datetime.utcnow() - timedelta(hours=3),
+                is_active=True,
+                finalization_open=True,
+            )
+        )
+        db.commit()
+
+    assert client.post(
+        "/detections",
+        json={"session_id": "stale-direct-sess", "rssi": -55, "proximity_ok": True},
+        headers=student_headers,
+    ).status_code == 404
+    assert client.post(
+        "/teacher/sessions/stale-direct-sess/open-finalization",
+        headers=teacher_headers,
+    ).status_code == 409
+    assert client.post(
+        "/attendance/finalize",
+        json={"session_id": "stale-direct-sess", "biometric_verified": True},
+        headers=student_headers,
+    ).status_code == 409
+
+    # Admin foreign-key and bounds validation
+    assert client.post(
+        "/admin/divisions",
+        json={"branch_id": 999999, "year": 2, "div_number": 1, "label": "X"},
+        headers=admin_headers,
+    ).status_code == 404
+    assert client.post(
+        "/admin/batches",
+        json={"division_id": 999999, "label": "B1"},
+        headers=admin_headers,
+    ).status_code == 404
+    assert client.post(
+        "/admin/schedule-slots",
+        json={
+            "assignment_id": ids["assignment_id"],
+            "semester_id": 999999,
+            "day_of_week": 1,
+            "time_start": "10:00",
+            "time_end": "11:00",
+        },
+        headers=admin_headers,
+    ).status_code == 404
+    assert client.post(
+        "/admin/schedule-slots",
+        json={
+            "assignment_id": ids["assignment_id"],
+            "semester_id": 1,
+            "day_of_week": 9,
+            "time_start": "10:00",
+            "time_end": "11:00",
+        },
+        headers=admin_headers,
+    ).status_code == 422
+
+    # Typed batch-submit rejects non-boolean verified values
+    assert client.post(
+        "/teacher/sessions/stale-direct-sess/attendance/batch-submit",
+        json=[{"student_id": "25CE001", "is_present": True, "verified": "not-a-bool"}],
+        headers=teacher_headers,
+    ).status_code == 422

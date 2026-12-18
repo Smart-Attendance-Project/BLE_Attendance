@@ -52,7 +52,7 @@ from app.schemas import (
     AttendanceOverrideIn, AttendanceStudentSummary, BatchDetectionIn,
     BatchIn, BatchOut, BranchIn, BranchOut, CreateAdminIn, CreateStudentIn,
     CreateTeacherIn, DetectionIn, DivisionIn, DivisionOut, DivisionStudentIn,
-    LoginRequest, OfflineSessionSyncRequest, RegisterRequest, ScheduleSlotIn, ScheduleSlotOut,
+    LoginRequest, OfflineDecisionIn, OfflineSessionSyncRequest, RegisterRequest, ScheduleSlotIn, ScheduleSlotOut,
     SemesterIn, SemesterOut, SessionAttendanceSummary, SessionCreateRequest,
     SessionOut, SubjectIn, SubjectOut, TokenResponse, UserOut,
 )
@@ -123,6 +123,21 @@ def _validate_embedding(raw: object) -> list[float] | None:
             return None
         out.append(float(item))
     return out
+
+
+def _close_if_stale(db: Session, session: LectureSession | None) -> bool:
+    if (
+        session is not None
+        and session.is_active
+        and session.starts_at is not None
+        and (datetime.utcnow() - session.starts_at > timedelta(hours=2))
+    ):
+        session.is_active = False
+        session.finalization_open = False
+        session.ends_at = session.starts_at + timedelta(hours=2)
+        db.commit()
+        return True
+    return False
 
 
 def _validate_division_and_batch(
@@ -563,11 +578,7 @@ def get_active_session(db: Session = Depends(get_db), current_user: User = Depen
     else:
         raise HTTPException(status_code=403, detail="Unsupported role")
     session = db.scalar(q.order_by(desc(LectureSession.starts_at)))
-    if session and session.starts_at and (datetime.utcnow() - session.starts_at > timedelta(hours=2)):
-        session.is_active = False
-        session.finalization_open = False
-        session.ends_at = session.starts_at + timedelta(hours=2)
-        db.commit()
+    if _close_if_stale(db, session):
         session = None
     if session is None:
         raise HTTPException(status_code=404, detail="No active session")
@@ -578,7 +589,7 @@ def get_active_session(db: Session = Depends(get_db), current_user: User = Depen
 def open_finalization(session_id: str, db: Session = Depends(get_db),
                       teacher: User = Depends(require_role(UserRole.teacher))):
     session = _get_own_session(db, session_id, teacher.id, lock=True)
-    if not session.is_active:
+    if not session.is_active or _close_if_stale(db, session):
         raise HTTPException(status_code=409, detail="Session already ended")
     session.finalization_open = True
     db.commit()
@@ -593,7 +604,7 @@ def submit_detection(payload: DetectionIn, db: Session = Depends(get_db),
                      student: User = Depends(require_role(UserRole.student))):
     limit_detections(db, student.id, Counter({payload.session_id: 1}), batch=False)
     session = db.get(LectureSession, payload.session_id)
-    if session is None or not session.is_active:
+    if session is None or not session.is_active or _close_if_stale(db, session):
         raise HTTPException(status_code=404, detail="Active session not found")
     if not _student_is_in_session(db, student.id, session):
         raise HTTPException(status_code=403, detail="Student is not enrolled in this class")
@@ -611,7 +622,7 @@ def submit_detection_batch(payload: BatchDetectionIn, db: Session = Depends(get_
     recorded = 0
     for item in payload.detections:
         session = db.get(LectureSession, item.session_id)
-        if not session or not session.is_active or session.teacher_user_id != teacher.id:
+        if not session or not session.is_active or _close_if_stale(db, session) or session.teacher_user_id != teacher.id:
             continue
         student = db.scalar(select(User).where(User.student_id == item.student_identifier))
         if not student:
@@ -648,7 +659,7 @@ def finalize_attendance(payload: AttendanceFinalizeIn, db: Session = Depends(get
         raise HTTPException(status_code=404, detail="Session not found")
     if not _student_is_in_session(db, student.id, session):
         raise HTTPException(status_code=403, detail="Student is not enrolled in this class")
-    if session.attendance_locked or not session.finalization_open:
+    if _close_if_stale(db, session) or session.attendance_locked or not session.finalization_open:
         raise HTTPException(status_code=409, detail="Finalization not open")
     audit_event(
         db, request, "attendance.finalize", target_id=student.id, actor=student, session_id=payload.session_id,
@@ -1073,6 +1084,8 @@ def list_branches(db: Session = Depends(get_db), _: User = Depends(get_current_u
 @app.post("/admin/divisions", response_model=DivisionOut)
 def create_division(payload: DivisionIn, db: Session = Depends(get_db),
                     _: User = Depends(require_admin)):
+    if db.get(Branch, payload.branch_id) is None:
+        raise HTTPException(status_code=404, detail="Branch not found")
     d = Division(branch_id=payload.branch_id, year=payload.year,
                  div_number=payload.div_number, label=payload.label,
                  start_student_id=payload.start_student_id,
@@ -1098,6 +1111,8 @@ def list_divisions(branch_id: int = Query(None), db: Session = Depends(get_db),
 @app.post("/admin/batches", response_model=BatchOut)
 def create_batch(payload: BatchIn, db: Session = Depends(get_db),
                  _: User = Depends(require_admin)):
+    if db.get(Division, payload.division_id) is None:
+        raise HTTPException(status_code=404, detail="Division not found")
     b = Batch(division_id=payload.division_id, label=payload.label)
     db.add(b)
     db.commit()
@@ -1186,6 +1201,12 @@ def delete_assignment(assignment_id: int, db: Session = Depends(get_db),
 @app.post("/admin/schedule-slots", response_model=ScheduleSlotOut)
 def create_slot(payload: ScheduleSlotIn, db: Session = Depends(get_db),
                 _: User = Depends(require_admin)):
+    if db.get(TeacherAssignment, payload.assignment_id) is None:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    if db.get(Semester, payload.semester_id) is None:
+        raise HTTPException(status_code=404, detail="Semester not found")
+    if payload.time_end <= payload.time_start:
+        raise HTTPException(status_code=422, detail="time_end must be after time_start")
     slot = ScheduleSlot(assignment_id=payload.assignment_id, semester_id=payload.semester_id,
                         day_of_week=payload.day_of_week, time_start=payload.time_start,
                         time_end=payload.time_end, room=payload.room)
@@ -1225,6 +1246,12 @@ def update_slot(slot_id: int, payload: ScheduleSlotIn, db: Session = Depends(get
     slot = db.get(ScheduleSlot, slot_id)
     if not slot:
         raise HTTPException(status_code=404, detail="Not found")
+    if db.get(TeacherAssignment, payload.assignment_id) is None:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    if db.get(Semester, payload.semester_id) is None:
+        raise HTTPException(status_code=404, detail="Semester not found")
+    if payload.time_end <= payload.time_start:
+        raise HTTPException(status_code=422, detail="time_end must be after time_start")
     slot.assignment_id = payload.assignment_id
     slot.semester_id = payload.semester_id
     slot.day_of_week = payload.day_of_week
@@ -1412,7 +1439,7 @@ def _apply_batch_attendance_decisions(
 @app.post("/teacher/sessions/{session_id}/attendance/batch-submit")
 def batch_submit_attendance(
     session_id: str,
-    payload: list[dict],
+    payload: list[OfflineDecisionIn],
     db: Session = Depends(get_db),
     teacher: User = Depends(require_role(UserRole.teacher)),
     request: Request = None,
@@ -1424,10 +1451,14 @@ def batch_submit_attendance(
     if session.attendance_locked:
         raise HTTPException(status_code=409, detail="Attendance is locked")
 
+    decisions = [
+        d.model_dump() if hasattr(d, "model_dump") else dict(d)
+        for d in payload
+    ]
     updated = _apply_batch_attendance_decisions(
         db,
         session,
-        payload,
+        decisions,
         override_reason="BLE batch submit",
         request=request,
         actor=teacher,

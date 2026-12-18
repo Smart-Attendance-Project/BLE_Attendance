@@ -112,6 +112,20 @@ func endSession(r *request) any {
 	})
 }
 
+func closeIfStale(r *request, row object) bool {
+	if row == nil || !flag(row["is_active"]) {
+		return false
+	}
+	startsAt, ok := row["starts_at"].(time.Time)
+	if !ok || nowUTC().Sub(startsAt) <= 2*time.Hour {
+		return false
+	}
+	r.exec("UPDATE sessions SET is_active=false,finalization_open=false,ends_at=$2 WHERE id=$1 AND is_active", row["id"], startsAt.Add(2*time.Hour))
+	row["is_active"] = false
+	row["finalization_open"] = false
+	return true
+}
+
 func activeSession(r *request) any {
 	where := " WHERE s.is_active AND "
 	switch r.user["role"] {
@@ -124,12 +138,8 @@ func activeSession(r *request) any {
 		fail(403, "Unsupported role")
 	}
 	row := r.one(sessionSelect+where+" ORDER BY s.starts_at DESC LIMIT 1", r.user["id"])
-	if row != nil {
-		startsAt := row["starts_at"].(time.Time)
-		if nowUTC().Sub(startsAt) > 2*time.Hour {
-			r.exec("UPDATE sessions SET is_active=false,finalization_open=false,ends_at=$2 WHERE id=$1 AND is_active", row["id"], startsAt.Add(2*time.Hour))
-			row = nil
-		}
+	if closeIfStale(r, row) {
+		row = nil
 	}
 	if row == nil {
 		fail(404, "No active session")
@@ -192,7 +202,7 @@ func openFinalization(r *request) any {
 	return r.transaction(func() any {
 		id := r.path["session_id"]
 		row := requireSession(r, id, r.user["id"], sessionWriteLock)
-		if !flag(row["is_active"]) {
+		if !flag(row["is_active"]) || closeIfStale(r, row) {
 			fail(409, "Session already ended")
 		}
 		r.exec("UPDATE sessions SET finalization_open=true WHERE id=$1", id)

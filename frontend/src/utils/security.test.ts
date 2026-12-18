@@ -61,7 +61,7 @@ describe("Frontend security helpers", () => {
     assert.equal(isValidPassword("x".repeat(129)), false);
     assert.equal(
       sanitizeDownloadFilename("../evil\r\nname.xlsx"),
-      ".._evil__name.xlsx",
+      "evil__name.xlsx",
     );
   });
 });

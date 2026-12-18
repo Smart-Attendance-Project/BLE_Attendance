@@ -224,6 +224,40 @@ void main() {
         );
       }
     });
+
+    test('401 Unauthorized clears cached token and face profile', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      try {
+        server.listen((req) async {
+          req.response.statusCode = HttpStatus.unauthorized;
+          await req.response.close();
+        });
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          var unauthorizedTriggered = false;
+          final client = ApiClient(
+            onUnauthorized: () => unauthorizedTriggered = true,
+          );
+          await client.setBaseUrl('http://127.0.0.1:${server.port}');
+          await client.saveToken('expired-or-revoked-jwt');
+          const storage = FlutterSecureStorage();
+          await storage.write(key: 'face_embedding', value: '[[0.1,0.2]]');
+          await storage.write(key: 'face_registered', value: 'true');
+
+          await expectLater(
+            () => client.getActiveSession(),
+            throwsA(anything),
+          );
+
+          expect(unauthorizedTriggered, isTrue);
+          expect(await client.readToken(), isNull);
+          expect(await storage.read(key: 'face_embedding'), isNull);
+          expect(await storage.read(key: 'face_registered'), isNull);
+        }, _DirectHttpOverrides());
+      } finally {
+        await server.close(force: true);
+      }
+    });
   });
 
   group('XML export & BLE payload hardening', () {

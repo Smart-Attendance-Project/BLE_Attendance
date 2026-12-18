@@ -77,6 +77,9 @@ func createBranch(r *request) any {
 func createDivision(r *request) any {
 	body := r.args()
 	return r.transaction(func() any {
+		if r.one("SELECT id FROM branches WHERE id=$1", body["branch_id"]) == nil {
+			fail(404, "Branch not found")
+		}
 		row := r.one(`INSERT INTO divisions (branch_id,year,div_number,label,start_student_id,end_student_id)
 			VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
 			body["branch_id"], body["year"], body["div_number"], body["label"], body["start_student_id"], body["end_student_id"])
@@ -92,6 +95,9 @@ func listDivisions(r *request) any {
 
 func createBatch(r *request) any {
 	body := r.args()
+	if r.one("SELECT id FROM divisions WHERE id=$1", body["division_id"]) == nil {
+		fail(404, "Division not found")
+	}
 	return r.one("INSERT INTO batches (division_id,label) VALUES ($1,$2) RETURNING "+batchFields, body["division_id"], body["label"])
 }
 
@@ -133,6 +139,15 @@ func deleteAssignment(r *request) any {
 func createSlot(r *request) any {
 	body := r.args()
 	return r.transaction(func() any {
+		if r.one("SELECT id FROM teacher_assignments WHERE id=$1", body["assignment_id"]) == nil {
+			fail(404, "Assignment not found")
+		}
+		if r.one("SELECT id FROM semesters WHERE id=$1", body["semester_id"]) == nil {
+			fail(404, "Semester not found")
+		}
+		if textValue(body["time_end"]) <= textValue(body["time_start"]) {
+			fail(422, "time_end must be after time_start")
+		}
 		row := r.one(`INSERT INTO schedule_slots (assignment_id,semester_id,day_of_week,time_start,time_end,room)
 			VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`, body["assignment_id"], body["semester_id"], body["day_of_week"],
 			body["time_start"], body["time_end"], body["room"])
@@ -151,6 +166,15 @@ func listSlots(r *request) any {
 func updateSlot(r *request) any {
 	body := r.args()
 	return r.transaction(func() any {
+		if r.one("SELECT id FROM teacher_assignments WHERE id=$1", body["assignment_id"]) == nil {
+			fail(404, "Assignment not found")
+		}
+		if r.one("SELECT id FROM semesters WHERE id=$1", body["semester_id"]) == nil {
+			fail(404, "Semester not found")
+		}
+		if textValue(body["time_end"]) <= textValue(body["time_start"]) {
+			fail(422, "time_end must be after time_start")
+		}
 		row := r.one(`UPDATE schedule_slots SET assignment_id=$2,semester_id=$3,day_of_week=$4,time_start=$5,time_end=$6,room=$7
 			WHERE id=$1 RETURNING id`, r.path["slot_id"], body["assignment_id"], body["semester_id"], body["day_of_week"],
 			body["time_start"], body["time_end"], body["room"])

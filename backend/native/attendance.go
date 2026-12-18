@@ -24,7 +24,7 @@ func (s *server) detection(r *request) any {
 	sessionID := textValue(body["session_id"])
 	s.limitDetections(r, student, map[string]int{sessionID: 1}, false)
 	session := r.one(sessionSelect+" WHERE s.id=$1 AND s.is_active", sessionID)
-	if session == nil {
+	if session == nil || closeIfStale(r, session) {
 		fail(404, "Active session not found")
 	}
 	if !enrolled(r, session, student) {
@@ -49,6 +49,7 @@ func (s *server) detectionBatch(r *request) any {
 		SELECT s.id,u.id,detection.rssi,detection.proximity_ok,clock_timestamp() AT TIME ZONE 'UTC'
 		FROM jsonb_to_recordset($1) AS detection(session_id text,student_identifier text,rssi integer,proximity_ok boolean)
 		JOIN sessions s ON s.id=detection.session_id AND s.is_active AND s.teacher_user_id=$2
+			AND s.starts_at >= ((NOW() AT TIME ZONE 'UTC') - INTERVAL '2 hours')
 		JOIN teacher_assignments a ON a.id=s.assignment_id JOIN divisions d ON d.id=a.division_id
 		JOIN users u ON u.student_id=detection.student_identifier
 		JOIN division_students e ON e.student_user_id=u.id AND e.division_id=a.division_id
@@ -82,7 +83,7 @@ func (s *server) finalizeAttendance(r *request) any {
 		if !enrolled(r, session, student) {
 			fail(403, "Student is not enrolled in this class")
 		}
-		if flag(session["attendance_locked"]) || !flag(session["finalization_open"]) {
+		if closeIfStale(r, session) || flag(session["attendance_locked"]) || !flag(session["finalization_open"]) {
 			fail(409, "Finalization not open")
 		}
 		s.audit(r, r.db, "attendance.finalize", student, r.user, session["id"], "allowed", nil)

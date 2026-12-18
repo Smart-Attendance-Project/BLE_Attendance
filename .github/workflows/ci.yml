@@ -61,6 +61,28 @@ jobs:
         working-directory: frontend
         run: npm run build
 
+      - name: Run frontend security unit tests
+        working-directory: frontend
+        run: npm run test
+
+  backend-native:
+    name: Native Go backend checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/native/go.mod
+
+      - name: Vet and build native Go server
+        working-directory: backend/native
+        run: |
+          go vet ./...
+          go build ./...
+
   mobile:
     name: Flutter tests and analysis
     runs-on: ubuntu-latest
@@ -166,11 +188,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify clear-text traffic is disabled in main Android manifest
+      - name: Verify clear-text traffic and backup flags in mobile manifests
         run: |
           MANIFEST="mobile/ble_attendance_mobile/android/app/src/main/AndroidManifest.xml"
+          PLIST="mobile/ble_attendance_mobile/ios/Runner/Info.plist"
           if grep -q 'android:usesCleartextTraffic="true"' "$MANIFEST"; then
             echo "::error file=$MANIFEST::Clear-text traffic is enabled in main Android manifest! Must be set to false for production."
             exit 1
           fi
-          echo "Main Android manifest clear-text check passed."
+          if ! grep -q 'android:allowBackup="false"' "$MANIFEST"; then
+            echo "::error file=$MANIFEST::android:allowBackup must be set to false in main Android manifest!"
+            exit 1
+          fi
+          if grep -A1 'UIFileSharingEnabled\|LSSupportsOpeningDocumentsInPlace' "$PLIST" | grep -q '<true/>'; then
+            echo "::error file=$PLIST::iOS file sharing and document-in-place flags must be false!"
+            exit 1
+          fi
+          echo "Mobile manifest and Info.plist security checks passed."

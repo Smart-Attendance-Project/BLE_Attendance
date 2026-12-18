@@ -54,7 +54,7 @@ class SessionCreateRequest(BaseModel):
 
 
 class OfflineDecisionIn(BaseModel):
-    student_id: str
+    student_id: str = Field(min_length=1, max_length=16)
     is_present: bool = False
     verified: Optional[bool] = None
 
@@ -152,7 +152,7 @@ class SessionAttendanceSummary(BaseModel):
 # ── Admin: Semester ───────────────────────────────────────────────────────────
 
 class SemesterIn(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=64)
     start_date: str  # YYYY-MM-DD
     end_date: str
     is_active: bool = False
@@ -169,8 +169,8 @@ class SemesterOut(BaseModel):
 # ── Admin: Branch / Division / Batch ─────────────────────────────────────────
 
 class BranchIn(BaseModel):
-    code: str
-    name: str
+    code: str = Field(min_length=1, max_length=32)
+    name: str = Field(min_length=1, max_length=120)
 
 
 class BranchOut(BaseModel):
@@ -181,11 +181,11 @@ class BranchOut(BaseModel):
 
 class DivisionIn(BaseModel):
     branch_id: int
-    year: int
-    div_number: int
-    label: str
-    start_student_id: Optional[str] = None
-    end_student_id: Optional[str] = None
+    year: int = Field(ge=1, le=6)
+    div_number: int = Field(ge=1, le=50)
+    label: str = Field(min_length=1, max_length=64)
+    start_student_id: Optional[str] = Field(default=None, max_length=16)
+    end_student_id: Optional[str] = Field(default=None, max_length=16)
 
 
 class DivisionOut(BaseModel):
@@ -201,7 +201,7 @@ class DivisionOut(BaseModel):
 
 class BatchIn(BaseModel):
     division_id: int
-    label: str
+    label: str = Field(min_length=1, max_length=64)
 
 
 class BatchOut(BaseModel):
@@ -213,9 +213,9 @@ class BatchOut(BaseModel):
 # ── Admin: Subject ────────────────────────────────────────────────────────────
 
 class SubjectIn(BaseModel):
-    code: str
-    name: str
-    subject_type: str = "lecture"
+    code: str = Field(min_length=1, max_length=32)
+    name: str = Field(min_length=1, max_length=120)
+    subject_type: str = Field(default="lecture", max_length=32)
 
 
 class SubjectOut(BaseModel):
@@ -252,10 +252,10 @@ class AssignmentOut(BaseModel):
 class ScheduleSlotIn(BaseModel):
     assignment_id: int
     semester_id: int
-    day_of_week: int  # 0=Mon..5=Sat
-    time_start: str
-    time_end: str
-    room: Optional[str] = None
+    day_of_week: int = Field(ge=0, le=6)  # 0=Mon..6=Sun
+    time_start: str = Field(min_length=4, max_length=16)
+    time_end: str = Field(min_length=4, max_length=16)
+    room: Optional[str] = Field(default=None, max_length=64)
 
 
 class ScheduleSlotOut(BaseModel):
