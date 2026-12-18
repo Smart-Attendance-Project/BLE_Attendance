@@ -138,13 +138,32 @@ jobs:
           EOF
           sed -i 's/^[[:space:]]*//' ~/.gradle/gradle.properties
 
+      - name: Resolve OTA updater target repository
+        id: release_target
+        env:
+          PUBLIC_RELEASE_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+          CONFIGURED_PUBLIC_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
+        run: |
+          PUBLIC_REPO="${CONFIGURED_PUBLIC_REPO:-Smart-Attendance-Project/BLE_Attendance}"
+          echo "public_repo=${PUBLIC_REPO}" >> $GITHUB_OUTPUT
+          if [ -n "$PUBLIC_RELEASE_TOKEN" ] && [ "${{ github.repository }}" != "$PUBLIC_REPO" ]; then
+            echo "has_public_mirror=true" >> $GITHUB_OUTPUT
+            echo "updater_repo=${PUBLIC_REPO}" >> $GITHUB_OUTPUT
+          elif [ "${{ github.repository }}" = "Smart-Attendance-Project/BLE-Attendance" ]; then
+            echo "has_public_mirror=false" >> $GITHUB_OUTPUT
+            echo "updater_repo=${PUBLIC_REPO}" >> $GITHUB_OUTPUT
+          else
+            echo "has_public_mirror=false" >> $GITHUB_OUTPUT
+            echo "updater_repo=${{ github.repository }}" >> $GITHUB_OUTPUT
+          fi
+
       - name: Build release APKs (split per ABI)
         working-directory: mobile/ble_attendance_mobile
         run: |
           for attempt in 1 2; do
             flutter build apk --release --split-per-abi \
               --target-platform android-arm64,android-arm \
-              --dart-define=GITHUB_RELEASES_REPO="${{ github.repository }}" \
+              --dart-define=GITHUB_RELEASES_REPO="${{ steps.release_target.outputs.updater_repo }}" \
               --build-name="${{ steps.version.outputs.version_name }}" \
               --build-number="${{ steps.version.outputs.version_code }}" && break
             if [ "$attempt" -eq 2 ]; then
@@ -193,3 +212,27 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mirror APK binaries to public releases repo
+        if: steps.release_target.outputs.has_public_mirror == 'true' && github.ref_name == 'main'
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          REPO="${{ steps.release_target.outputs.public_repo }}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "ble_attendance-arm64-${TAG}.apk" \
+              "ble_attendance-arm32-${TAG}.apk" \
+              SHA256SUMS.txt \
+              --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" \
+              "ble_attendance-arm64-${TAG}.apk" \
+              "ble_attendance-arm32-${TAG}.apk" \
+              SHA256SUMS.txt \
+              --repo "$REPO" \
+              --target main \
+              --title "${{ steps.version.outputs.name }}" \
+              --notes "Automated release APKs & SHA-256 checksums for in-app updates."
+          fi
