@@ -12,6 +12,8 @@ import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 
 class MainActivity : FlutterFragmentActivity() {
     companion object {
@@ -71,8 +73,31 @@ class MainActivity : FlutterFragmentActivity() {
                         result.error("app_info_failed", e.message, null)
                     }
                 }
+                "verifyApk" -> {
+                    val filePath = call.argument<String>("filePath")
+                    val expectedSha256 = call.argument<String>("expectedSha256")
+                    val expectedSize = call.argument<Number>("expectedSize")?.toLong()
+                    if (filePath.isNullOrBlank()) {
+                        result.error("invalid_args", "Missing APK file path.", null)
+                        return@setMethodCallHandler
+                    }
+                    val apkFile = File(filePath)
+                    if (!apkFile.exists()) {
+                        result.error("missing_apk", "Downloaded APK not found.", null)
+                        return@setMethodCallHandler
+                    }
+                    val failure = verifyApkFile(apkFile, expectedSize, expectedSha256)
+                    if (failure != null) {
+                        apkFile.delete()
+                        result.success(mapOf("valid" to false, "reason" to failure))
+                    } else {
+                        result.success(mapOf("valid" to true))
+                    }
+                }
                 "installApk" -> {
                     val filePath = call.argument<String>("filePath")
+                    val expectedSha256 = call.argument<String>("expectedSha256")
+                    val expectedSize = call.argument<Number>("expectedSize")?.toLong()
                     if (filePath.isNullOrBlank()) {
                         result.error("invalid_args", "Missing APK file path.", null)
                         return@setMethodCallHandler
@@ -95,18 +120,40 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(mapOf("status" to "needs_permission"))
                         return@setMethodCallHandler
                     }
+                    val failure = verifyApkFile(apkFile, expectedSize, expectedSha256)
+                    if (failure != null) {
+                        apkFile.delete()
+                        result.error("invalid_apk", failure, null)
+                        return@setMethodCallHandler
+                    }
                     try {
                         val apkUri = FileProvider.getUriForFile(
                             this,
                             "$packageName.update_provider",
                             apkFile,
                         )
-                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        @Suppress("DEPRECATION")
+                        val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
                             setDataAndType(apkUri, "application/vnd.android.package-archive")
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                            putExtra(Intent.EXTRA_RETURN_RESULT, true)
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_ACTIVITY_NEW_TASK,
+                            )
                         }
-                        startActivity(installIntent)
+                        try {
+                            startActivity(installIntent)
+                        } catch (_: Exception) {
+                            val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                                addFlags(
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_ACTIVITY_NEW_TASK,
+                                )
+                            }
+                            startActivity(fallbackIntent)
+                        }
                         result.success(mapOf("status" to "launched"))
                     } catch (e: Exception) {
                         result.error("install_failed", e.message, null)
@@ -115,6 +162,48 @@ class MainActivity : FlutterFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun verifyApkFile(
+        file: File,
+        expectedSize: Long?,
+        expectedSha256: String?,
+    ): String? {
+        if (expectedSize != null && expectedSize > 0 && file.length() != expectedSize) {
+            return "Downloaded APK size does not match the release"
+        }
+        if (!expectedSha256.isNullOrBlank()) {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+            if (!expectedSha256.equals(actual, ignoreCase = true)) {
+                return "Downloaded APK failed its SHA-256 check"
+            }
+        }
+        val archive = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageArchiveInfo(
+                    file.absolutePath,
+                    PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (archive?.packageName != packageName) {
+            return "Downloaded APK is not $packageName"
+        }
+        return null
     }
 
     override fun onPause() {

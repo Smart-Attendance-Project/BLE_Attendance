@@ -10,10 +10,20 @@ import 'package:path_provider/path_provider.dart';
 import 'app_notice.dart';
 import 'app_theme.dart';
 
-const String kDefaultGitHubReleasesRepo = String.fromEnvironment(
+const String kOverrideGitHubRepo = String.fromEnvironment(
   'GITHUB_RELEASES_REPO',
-  defaultValue: '25CE101-MOKSH-CE-CSPIT/BLE_Attendance',
+  defaultValue: '',
 );
+
+const List<String> kDefaultGitHubReleaseRepos = [
+  'Smart-Attendance-Project/BLE_Attendance',
+  'Smart-Attendance-Project/BLE-Attendance',
+];
+
+const String kTargetReleaseBranch = 'main';
+const String _kCacheSubdir = 'apk_updates';
+const String _kPartialSuffix = '.part';
+const int _kMaxDownloadRetries = 5;
 
 const MethodChannel _kAppUpdaterChannel = MethodChannel(
   'ble_attendance_mobile/app_updater',
@@ -34,11 +44,15 @@ class ReleaseApkAsset {
     required this.name,
     required this.downloadUrl,
     required this.sizeBytes,
+    this.sha256,
+    this.state,
   });
 
   final String name;
   final String downloadUrl;
   final int sizeBytes;
+  final String? sha256;
+  final String? state;
 }
 
 class AppUpdateInfo {
@@ -64,11 +78,51 @@ class AppUpdateInfo {
       versionCode != null ? 'v$versionName+$versionCode' : 'v$versionName';
 }
 
+class LocalAppInfo {
+  const LocalAppInfo({
+    required this.versionName,
+    required this.versionCode,
+    required this.supportedAbis,
+  });
+
+  final String versionName;
+  final int? versionCode;
+  final List<String> supportedAbis;
+}
+
 enum InstallApkStatus { launched, needsPermission }
 
-/// Parses release tags such as `v4.1.0-14-718b998`, `v4.1.0+14`, or `v4.1.0`.
+sealed class UpdateDownloadState {
+  const UpdateDownloadState();
+}
+
+class UpdateDownloadIdle extends UpdateDownloadState {
+  const UpdateDownloadIdle();
+}
+
+class UpdateDownloadInProgress extends UpdateDownloadState {
+  const UpdateDownloadInProgress(this.fraction);
+  final double? fraction;
+}
+
+class UpdateDownloadReady extends UpdateDownloadState {
+  const UpdateDownloadReady(this.filePath);
+  final String filePath;
+}
+
+class UpdateDownloadNeedsPermission extends UpdateDownloadState {
+  const UpdateDownloadNeedsPermission(this.filePath);
+  final String filePath;
+}
+
+class UpdateDownloadFailed extends UpdateDownloadState {
+  const UpdateDownloadFailed(this.message);
+  final String message;
+}
+
+/// Parses CI release tags such as `v4.1.0-14-718b998`, `v4.1.0+14`, or `v4.1.0`.
 ///
-/// Returns `null` for non-app release tags like `face-check-v1.0.0-...`.
+/// Returns `null` for auxiliary releases like `face-check-v1.0.0-...`.
 ParsedReleaseVersion? parseReleaseTagVersion(String tag) {
   final trimmed = tag.trim();
   if (trimmed.isEmpty) return null;
@@ -120,13 +174,16 @@ bool isRemoteUpdateNewer({
   return false;
 }
 
+/// Picks the device-appropriate uploaded APK asset (following BitChord's asset
+/// filtering rules: uploaded only, main app APKs only, ABI split first).
 ReleaseApkAsset? selectBestApkAsset(
   List<ReleaseApkAsset> assets,
   List<String> supportedAbis,
 ) {
   final apkAssets = assets.where((a) {
     final lower = a.name.toLowerCase();
-    return lower.endsWith('.apk') && a.downloadUrl.isNotEmpty;
+    final uploadedOk = a.state == null || a.state == 'uploaded';
+    return lower.endsWith('.apk') && a.downloadUrl.isNotEmpty && uploadedOk;
   }).toList();
   if (apkAssets.isEmpty) return null;
 
@@ -156,17 +213,27 @@ ReleaseApkAsset? selectBestApkAsset(
   return candidates.first;
 }
 
+/// Selects the highest-version non-draft release targeting [targetBranch].
 AppUpdateInfo? findLatestUpdateFromReleases(
   List<dynamic> releasesJson, {
   required String localVersionName,
   required int? localVersionCode,
   required List<String> supportedAbis,
+  String? targetBranch = kTargetReleaseBranch,
 }) {
   AppUpdateInfo? best;
 
   for (final item in releasesJson) {
     if (item is! Map) continue;
     if (item['draft'] == true || item['prerelease'] == true) continue;
+
+    final commitish = item['target_commitish']?.toString().trim();
+    if (targetBranch != null &&
+        commitish != null &&
+        commitish.isNotEmpty &&
+        commitish != targetBranch) {
+      continue;
+    }
 
     final tagName = item['tag_name']?.toString() ?? '';
     final parsed = parseReleaseTagVersion(tagName);
@@ -179,9 +246,20 @@ AppUpdateInfo? findLatestUpdateFromReleases(
       final name = raw['name']?.toString() ?? '';
       final url = raw['browser_download_url']?.toString() ?? '';
       final size = (raw['size'] as num?)?.toInt() ?? 0;
+      final state = raw['state']?.toString();
+      final rawDigest = raw['digest']?.toString() ?? '';
+      final digest = rawDigest.startsWith('sha256:')
+          ? rawDigest.substring('sha256:'.length)
+          : (rawDigest.length == 64 ? rawDigest : null);
       if (name.isNotEmpty && url.isNotEmpty) {
         assets.add(
-          ReleaseApkAsset(name: name, downloadUrl: url, sizeBytes: size),
+          ReleaseApkAsset(
+            name: name,
+            downloadUrl: url,
+            sizeBytes: size,
+            sha256: (digest != null && digest.length == 64) ? digest : null,
+            state: state,
+          ),
         );
       }
     }
@@ -224,23 +302,140 @@ AppUpdateInfo? findLatestUpdateFromReleases(
   return best;
 }
 
-class LocalAppInfo {
-  const LocalAppInfo({
-    required this.versionName,
-    required this.versionCode,
-    required this.supportedAbis,
-  });
+bool _isTransientHttpStatus(int code) =>
+    code == 408 || code == 425 || code == 429 || code >= 500;
 
-  final String versionName;
-  final int? versionCode;
-  final List<String> supportedAbis;
+class RetryableDownloadException implements Exception {
+  RetryableDownloadException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// Streams [url] into [partial], resuming via HTTP `Range` if [partial]
+/// already holds bytes. Matches BitChord's `AppUpdateChecker.transfer` design:
+/// plain identity bytes, 416 handling, 206 vs 200 fallback, and partial
+/// preservation across user cancellation or transient drops.
+Future<bool> transferApkWithResume(
+  Uri url,
+  File partial, {
+  required bool Function() isCancelled,
+  void Function(double? fraction)? onProgress,
+  HttpClient Function()? clientFactory,
+  int? fallbackTotalBytes,
+}) async {
+  final have = await partial.exists() ? await partial.length() : 0;
+  final client = (clientFactory ?? HttpClient.new)();
+  client.connectionTimeout = const Duration(seconds: 15);
+  try {
+    if (isCancelled()) return false;
+    final request = await client.getUrl(url);
+    request.followRedirects = true;
+    request.maxRedirects = 8;
+    // Plain bytes only so byte-range resumes align with file offsets on disk.
+    request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    request.headers.set(HttpHeaders.acceptHeader, 'application/octet-stream');
+    if (have > 0) {
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=$have-');
+    }
+
+    final response = await request.close();
+    if (response.statusCode == 416) {
+      await response.drain<void>();
+      final contentRange = response.headers.value(
+        HttpHeaders.contentRangeHeader,
+      );
+      final totalSize = int.tryParse(contentRange?.split('/').last ?? '');
+      if (totalSize != null && totalSize == have) {
+        return true;
+      }
+      if (await partial.exists()) await partial.delete();
+      throw RetryableDownloadException('Download restarted');
+    }
+
+    if (_isTransientHttpStatus(response.statusCode)) {
+      await response.drain<void>();
+      throw RetryableDownloadException(
+        'Download failed: HTTP ${response.statusCode}',
+      );
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      await response.drain<void>();
+      throw Exception('Download failed: HTTP ${response.statusCode}');
+    }
+
+    var resumed = response.statusCode == 206 && have > 0;
+    if (resumed) {
+      final rangeHeader = response.headers.value(
+        HttpHeaders.contentRangeHeader,
+      );
+      final startStr = rangeHeader
+          ?.replaceFirst('bytes ', '')
+          .split('-')
+          .first
+          .trim();
+      final start = int.tryParse(startStr ?? '');
+      if (start != have) {
+        await response.drain<void>();
+        if (await partial.exists()) await partial.delete();
+        throw RetryableDownloadException('Server resumed from the wrong offset');
+      }
+    }
+
+    final offset = resumed ? have : 0;
+    final remaining = response.contentLength > 0 ? response.contentLength : null;
+    final total = remaining != null
+        ? remaining + offset
+        : (fallbackTotalBytes != null && fallbackTotalBytes > 0
+            ? fallbackTotalBytes
+            : null);
+
+    var written = offset;
+    final sink = partial.openWrite(
+      mode: resumed ? FileMode.append : FileMode.write,
+    );
+    try {
+      await for (final chunk in response) {
+        if (isCancelled()) {
+          await sink.flush();
+          await sink.close();
+          return false;
+        }
+        sink.add(chunk);
+        written += chunk.length;
+        if (onProgress != null) {
+          onProgress(
+            total != null && total > 0 ? (written / total).clamp(0.0, 1.0) : null,
+          );
+        }
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+
+    if (remaining != null && written != offset + remaining) {
+      throw RetryableDownloadException('Connection closed early');
+    }
+    return true;
+  } on SocketException catch (e) {
+    throw RetryableDownloadException(e.message);
+  } on HttpException catch (e) {
+    throw RetryableDownloadException(e.message);
+  } on TimeoutException {
+    throw RetryableDownloadException('Connection timed out');
+  } finally {
+    client.close(force: true);
+  }
 }
 
 class AppUpdaterService {
   AppUpdaterService({
     Dio? dio,
-    this.repo = kDefaultGitHubReleasesRepo,
-  }) : _dio = dio ??
+    List<String>? repos,
+  })  : _dio = dio ??
             Dio(
               BaseOptions(
                 connectTimeout: const Duration(seconds: 8),
@@ -249,10 +444,25 @@ class AppUpdaterService {
                   'Accept': 'application/vnd.github+json',
                 },
               ),
-            );
+            ),
+        repos = repos ??
+            [
+              if (kOverrideGitHubRepo.trim().isNotEmpty)
+                kOverrideGitHubRepo.trim(),
+              ...kDefaultGitHubReleaseRepos,
+            ];
 
   final Dio _dio;
-  final String repo;
+  final List<String> repos;
+
+  final ValueNotifier<AppUpdateInfo?> availableUpdate = ValueNotifier(null);
+  final ValueNotifier<UpdateDownloadState> downloadState = ValueNotifier(
+    const UpdateDownloadIdle(),
+  );
+
+  bool _downloadCancelled = false;
+  bool _downloadActive = false;
+  Future<void>? _downloadFuture;
 
   static bool _autoCheckedThisSession = false;
 
@@ -289,76 +499,202 @@ class AppUpdaterService {
     }
   }
 
-  Future<AppUpdateInfo?> checkForUpdate() async {
-    if (kIsWeb || !Platform.isAndroid || repo.trim().isEmpty) {
-      return null;
-    }
-    final local = await getLocalAppInfo();
-    final resp = await _dio.get<List<dynamic>>(
-      'https://api.github.com/repos/$repo/releases',
-      queryParameters: const {'per_page': 15},
-    );
-    final releases = resp.data;
-    if (releases == null) return null;
-
-    return findLatestUpdateFromReleases(
-      releases,
-      localVersionName: local.versionName,
-      localVersionCode: local.versionCode,
-      supportedAbis: local.supportedAbis,
-    );
-  }
-
-  Future<String> downloadApk(
-    AppUpdateInfo update, {
-    required void Function(double? progress) onProgress,
-    CancelToken? cancelToken,
-  }) async {
-    final tempDir = await getTemporaryDirectory();
-    final updateDir = Directory('${tempDir.path}/apk_updates');
-    if (await updateDir.exists()) {
+  Future<void> clearStaleCache() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    if (_downloadActive || downloadState.value is UpdateDownloadReady) return;
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final updateDir = Directory('${tempDir.path}/$_kCacheSubdir');
+      if (!await updateDir.exists()) return;
       await for (final entity in updateDir.list()) {
-        if (entity is File && entity.path.toLowerCase().endsWith('.apk')) {
+        if (entity is File && !entity.path.endsWith(_kPartialSuffix)) {
           try {
             await entity.delete();
           } catch (_) {}
         }
       }
-    } else {
-      await updateDir.create(recursive: true);
-    }
-
-    final filePath = '${updateDir.path}/${update.asset.name}';
-    await _dio.download(
-      update.asset.downloadUrl,
-      filePath,
-      cancelToken: cancelToken,
-      options: Options(
-        receiveTimeout: const Duration(minutes: 5),
-        headers: const {'Accept': 'application/octet-stream'},
-      ),
-      onReceiveProgress: (received, total) {
-        final effectiveTotal = total > 0 ? total : update.asset.sizeBytes;
-        if (effectiveTotal > 0) {
-          onProgress((received / effectiveTotal).clamp(0.0, 1.0));
-        } else {
-          onProgress(null);
-        }
-      },
-    );
-    return filePath;
+    } catch (_) {}
   }
 
-  Future<InstallApkStatus> installApk(String filePath) async {
-    final raw = await _kAppUpdaterChannel.invokeMapMethod<String, dynamic>(
-      'installApk',
-      {'filePath': filePath},
-    );
-    final status = raw?['status']?.toString();
-    if (status == 'needs_permission') {
-      return InstallApkStatus.needsPermission;
+  Future<AppUpdateInfo?> _checkRepo(String repo, LocalAppInfo local) async {
+    try {
+      final resp = await _dio.get<List<dynamic>>(
+        'https://api.github.com/repos/$repo/releases',
+        queryParameters: const {'per_page': 20},
+      );
+      final releases = resp.data;
+      if (releases == null) return null;
+      return findLatestUpdateFromReleases(
+        releases,
+        localVersionName: local.versionName,
+        localVersionCode: local.versionCode,
+        supportedAbis: local.supportedAbis,
+        targetBranch: kTargetReleaseBranch,
+      );
+    } catch (_) {
+      return null;
     }
-    return InstallApkStatus.launched;
+  }
+
+  /// Queries all configured repos (skipping any 404/unreachable repo cleanly
+  /// like BitChord's `RELEASE_REPOS`) and returns the highest-version release.
+  Future<AppUpdateInfo?> checkForUpdate() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    final local = await getLocalAppInfo();
+    final visited = <String>{};
+    AppUpdateInfo? best;
+    for (final repo in repos) {
+      final trimmed = repo.trim();
+      if (trimmed.isEmpty || !visited.add(trimmed)) continue;
+      final candidate = await _checkRepo(trimmed, local);
+      if (candidate == null) continue;
+      if (best == null ||
+          isRemoteUpdateNewer(
+            localVersionName: best.versionName,
+            localVersionCode: best.versionCode,
+            remoteVersionName: candidate.versionName,
+            remoteVersionCode: candidate.versionCode,
+          )) {
+        best = candidate;
+      }
+    }
+    if (best != null) {
+      availableUpdate.value = best;
+    }
+    return best;
+  }
+
+  Future<void> startDownload(AppUpdateInfo update) async {
+    if (_downloadActive) return;
+    if (_downloadFuture != null) {
+      await _downloadFuture;
+    }
+    _downloadCancelled = false;
+    _downloadActive = true;
+    final future = _runDownloadWithRetries(update);
+    _downloadFuture = future;
+    try {
+      await future;
+    } finally {
+      _downloadActive = false;
+    }
+  }
+
+  Future<void> _runDownloadWithRetries(AppUpdateInfo update) async {
+    downloadState.value = const UpdateDownloadInProgress(0);
+
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final updateDir = Directory('${tempDir.path}/$_kCacheSubdir');
+      await updateDir.create(recursive: true);
+
+      final target = File('${updateDir.path}/${update.asset.name}');
+      final partial = File('${target.path}$_kPartialSuffix');
+
+      await for (final entity in updateDir.list()) {
+        if (entity is File && entity.path != partial.path) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+
+      var attempt = 0;
+      while (true) {
+        try {
+          final completed = await transferApkWithResume(
+            Uri.parse(update.asset.downloadUrl),
+            partial,
+            isCancelled: () => _downloadCancelled,
+            fallbackTotalBytes: update.asset.sizeBytes,
+            onProgress: (fraction) {
+              if (!_downloadCancelled) {
+                downloadState.value = UpdateDownloadInProgress(fraction);
+              }
+            },
+          );
+          if (!completed || _downloadCancelled) {
+            downloadState.value = const UpdateDownloadIdle();
+            return;
+          }
+
+          final verified = await _kAppUpdaterChannel
+              .invokeMapMethod<String, dynamic>('verifyApk', {
+            'filePath': partial.path,
+            'expectedSize': update.asset.sizeBytes,
+            'expectedSha256': update.asset.sha256,
+          });
+          if (verified?['valid'] != true) {
+            if (await partial.exists()) await partial.delete();
+            final reason = verified?['reason']?.toString() ??
+                'Downloaded APK failed verification';
+            downloadState.value = UpdateDownloadFailed(reason);
+            return;
+          }
+
+          if (await target.exists()) await target.delete();
+          await partial.rename(target.path);
+          downloadState.value = UpdateDownloadReady(target.path);
+          return;
+        } on RetryableDownloadException catch (e) {
+          if (_downloadCancelled) {
+            downloadState.value = const UpdateDownloadIdle();
+            return;
+          }
+          attempt++;
+          if (attempt > _kMaxDownloadRetries) {
+            downloadState.value = UpdateDownloadFailed(e.message);
+            return;
+          }
+          final waitMs = 1000 << (attempt - 1);
+          await Future<void>.delayed(Duration(milliseconds: waitMs));
+        } catch (e) {
+          if (_downloadCancelled) {
+            downloadState.value = const UpdateDownloadIdle();
+          } else {
+            downloadState.value = UpdateDownloadFailed(
+              'Download failed. Check your network and try again.',
+            );
+          }
+          return;
+        }
+      }
+    } catch (_) {
+      downloadState.value = const UpdateDownloadFailed(
+        'Could not prepare temporary storage for the update.',
+      );
+    }
+  }
+
+  void cancelDownload() {
+    _downloadCancelled = true;
+    downloadState.value = const UpdateDownloadIdle();
+  }
+
+  Future<void> installReadyApk(String filePath, AppUpdateInfo update) async {
+    try {
+      final raw = await _kAppUpdaterChannel.invokeMapMethod<String, dynamic>(
+        'installApk',
+        {
+          'filePath': filePath,
+          'expectedSize': update.asset.sizeBytes,
+          'expectedSha256': update.asset.sha256,
+        },
+      );
+      if (raw?['status']?.toString() == 'needs_permission') {
+        downloadState.value = UpdateDownloadNeedsPermission(filePath);
+      } else {
+        downloadState.value = UpdateDownloadReady(filePath);
+      }
+    } on PlatformException catch (e) {
+      downloadState.value = UpdateDownloadFailed(
+        e.message ?? 'Could not open Android package installer.',
+      );
+    } catch (_) {
+      downloadState.value = const UpdateDownloadFailed(
+        'Could not open Android package installer.',
+      );
+    }
   }
 }
 
@@ -370,6 +706,7 @@ Future<void> checkForAppUpdateOnStartup(BuildContext context) async {
   AppUpdaterService._autoCheckedThisSession = true;
 
   try {
+    await appUpdaterService.clearStaleCache();
     final update = await appUpdaterService.checkForUpdate();
     if (update == null || !context.mounted) return;
     await showAppUpdateDialog(
@@ -397,7 +734,7 @@ Future<void> showAppUpdateDialog(
     return;
   }
 
-  AppUpdateInfo? resolvedUpdate = preloadedUpdate;
+  var resolvedUpdate = preloadedUpdate ?? appUpdaterService.availableUpdate.value;
   LocalAppInfo? localInfo;
   if (resolvedUpdate == null && checkIfNone) {
     showDialog<void>(
@@ -423,7 +760,7 @@ Future<void> showAppUpdateDialog(
     try {
       localInfo = await appUpdaterService.getLocalAppInfo();
       resolvedUpdate = await appUpdaterService.checkForUpdate();
-    } catch (e) {
+    } catch (_) {
       if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
       if (context.mounted) {
         showAppNotice(
@@ -447,7 +784,7 @@ Future<void> showAppUpdateDialog(
     showAppNotice(
       context,
       title: 'Up to Date',
-      message: 'You already have the $verLabel installed.',
+      message: 'You already have $verLabel installed.',
       kind: AppNoticeKind.success,
     );
     return;
@@ -456,216 +793,328 @@ Future<void> showAppUpdateDialog(
   if (!context.mounted) return;
   await showDialog<void>(
     context: context,
-    barrierDismissible: false,
-    builder: (_) => _AppUpdateInstallDialog(update: resolvedUpdate!),
+    barrierDismissible: true,
+    builder: (_) => AppUpdateInstallDialog(update: resolvedUpdate!),
   );
 }
 
-class _AppUpdateInstallDialog extends StatefulWidget {
-  const _AppUpdateInstallDialog({required this.update});
+class AppUpdateInstallDialog extends StatelessWidget {
+  const AppUpdateInstallDialog({super.key, required this.update});
 
   final AppUpdateInfo update;
 
-  @override
-  State<_AppUpdateInstallDialog> createState() =>
-      _AppUpdateInstallDialogState();
-}
-
-class _AppUpdateInstallDialogState extends State<_AppUpdateInstallDialog> {
-  final CancelToken _cancelToken = CancelToken();
-  bool _downloading = false;
-  bool _needsInstallPermission = false;
-  double? _progress;
-  String? _downloadedPath;
-  String? _error;
-
-  @override
-  void dispose() {
-    if (_downloading && !_cancelToken.isCancelled) {
-      _cancelToken.cancel('Dialog closed');
-    }
-    super.dispose();
-  }
-
   String _formatSizeMb(int bytes) {
     if (bytes <= 0) return '';
-    final mb = bytes / (1024 * 1024);
-    return '${mb.toStringAsFixed(1)} MB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
-  Future<void> _startDownloadAndInstall() async {
-    setState(() {
-      _downloading = true;
-      _needsInstallPermission = false;
-      _progress = 0;
-      _error = null;
-    });
-    try {
-      final path = await appUpdaterService.downloadApk(
-        widget.update,
-        cancelToken: _cancelToken,
-        onProgress: (value) {
-          if (mounted) setState(() => _progress = value);
-        },
-      );
-      if (!mounted) return;
-      _downloadedPath = path;
-      await _triggerInstall(path);
-    } on DioException catch (e) {
-      if (e.type == DioExceptionType.cancel || !mounted) return;
-      setState(() {
-        _downloading = false;
-        _error = 'Download failed. Check your connection and retry.';
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _downloading = false;
-        _error = 'Could not prepare the update APK.';
-      });
-    }
-  }
-
-  Future<void> _triggerInstall(String path) async {
-    try {
-      final status = await appUpdaterService.installApk(path);
-      if (!mounted) return;
-      if (status == InstallApkStatus.needsPermission) {
-        setState(() {
-          _downloading = false;
-          _needsInstallPermission = true;
-        });
-      } else {
-        Navigator.of(context).pop();
-      }
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _downloading = false;
-        _error = 'Failed to open Android package installer.';
-      });
-    }
+  String _cleanNotes(String raw) {
+    return raw
+        .replaceAll(RegExp(r'^#{1,6}\s*', multiLine: true), '')
+        .replaceAll('**', '')
+        .replaceAll('`', '')
+        .trim();
   }
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    final sizeLabel = _formatSizeMb(widget.update.asset.sizeBytes);
-    final pct = _progress != null ? '${(_progress! * 100).round()}%' : '';
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final sizeLabel = _formatSizeMb(update.asset.sizeBytes);
+    final notes = _cleanNotes(update.releaseNotes);
 
-    return AlertDialog(
-      title: Row(
-        children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: p.infoSoft,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: p.infoBorder),
-            ),
-            child: Icon(
-              Icons.system_update_rounded,
-              size: 20,
-              color: p.infoText,
-            ),
+    return ValueListenableBuilder<UpdateDownloadState>(
+      valueListenable: appUpdaterService.downloadState,
+      builder: (context, state, _) {
+        final isDownloading = state is UpdateDownloadInProgress;
+        final isReady = state is UpdateDownloadReady;
+        final needsPermission = state is UpdateDownloadNeedsPermission;
+        final failed = state is UpdateDownloadFailed ? state : null;
+        final fraction = state is UpdateDownloadInProgress ? state.fraction : null;
+
+        final String statusMessage;
+        if (isDownloading) {
+          final pct = fraction != null ? ' (${(fraction * 100).round()}%)' : '';
+          statusMessage = 'Downloading ${update.displayVersion}$pct…';
+        } else if (isReady) {
+          statusMessage =
+              'Verified & ready to install ${update.displayVersion}.';
+        } else if (needsPermission) {
+          statusMessage =
+              'Allow "Install unknown apps" in Settings, then tap Install Now.';
+        } else if (failed != null) {
+          statusMessage = 'Download failed for ${update.displayVersion}.';
+        } else {
+          statusMessage =
+              'A new update from main branch is ready. Installs cleanly over your app.';
+        }
+
+        return Dialog(
+          backgroundColor: p.surface,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+            side: BorderSide(color: isDark ? p.borderStrong : p.border),
           ),
-          const SizedBox(width: 12),
-          Expanded(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  'Update Available',
-                  style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
-                    color: p.heading,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: p.infoSoft,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: p.infoBorder),
+                            ),
+                            child: Icon(
+                              isReady
+                                  ? Icons.install_mobile_rounded
+                                  : Icons.system_update_rounded,
+                              size: 20,
+                              color: p.infoText,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Software Update',
+                                  style: TextStyle(
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w800,
+                                    color: p.heading,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: p.surfaceSubtle,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: p.border),
+                                  ),
+                                  child: Text(
+                                    [
+                                      update.displayVersion,
+                                      if (sizeLabel.isNotEmpty) sizeLabel,
+                                    ].join(' · '),
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: p.muted,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        statusMessage,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: p.body,
+                          height: 1.4,
+                        ),
+                      ),
+                      if (isDownloading) ...[
+                        const SizedBox(height: 14),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
+                          child: LinearProgressIndicator(
+                            value: fraction,
+                            minHeight: 5,
+                            backgroundColor: p.border,
+                            color: p.accent,
+                          ),
+                        ),
+                      ],
+                      if (failed != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: p.crimsonSoft,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: p.crimsonBorder),
+                          ),
+                          child: Text(
+                            failed.message,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: p.crimsonText,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (notes.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        Text(
+                          "WHAT'S NEW",
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.6,
+                            color: p.muted,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Container(
+                          constraints: const BoxConstraints(maxHeight: 160),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: p.canvasBg,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: p.border),
+                          ),
+                          child: SingleChildScrollView(
+                            child: Text(
+                              notes,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: p.body,
+                                height: 1.38,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
-                Text(
-                  [
-                    widget.update.displayVersion,
-                    if (sizeLabel.isNotEmpty) sizeLabel,
-                  ].join(' · '),
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: p.muted,
-                  ),
+                Divider(height: 1, thickness: 1, color: p.border),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                  child: _buildActions(context, p, state),
                 ),
               ],
             ),
           ),
-        ],
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+        );
+      },
+    );
+  }
+
+  Widget _buildActions(
+    BuildContext context,
+    AppPalette p,
+    UpdateDownloadState state,
+  ) {
+    if (state is UpdateDownloadInProgress) {
+      return Row(
         children: [
-          Text(
-            _needsInstallPermission
-                ? 'Allow "Install unknown apps" for BLE Attendance in the opened Settings screen, then tap Install Now.'
-                : 'A newer version of BLE Attendance is ready. It will update directly over your installed app without clearing your login.',
-            style: TextStyle(fontSize: 13.5, color: p.body, height: 1.38),
-          ),
-          if (_downloading) ...[
-            const SizedBox(height: 16),
-            LinearProgressIndicator(
-              value: _progress,
-              backgroundColor: p.border,
-              color: p.accent,
-              minHeight: 6,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              pct.isNotEmpty ? 'Downloading APK… $pct' : 'Downloading APK…',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: p.muted,
-              ),
-            ),
-          ],
-          if (_error != null) ...[
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: p.crimsonSoft,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: p.crimsonBorder),
-              ),
-              child: Text(
-                _error!,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: p.crimsonText,
+          Expanded(
+            child: OutlinedButton(
+              onPressed: () {
+                appUpdaterService.cancelDownload();
+                Navigator.of(context).pop();
+              },
+              style: OutlinedButton.styleFrom(
+                foregroundColor: p.crimsonText,
+                side: BorderSide(color: p.crimsonBorder),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
                 ),
               ),
+              child: const Text(
+                'Cancel',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
-          ],
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: FilledButton(
+              onPressed: () => Navigator.of(context).pop(),
+              style: FilledButton.styleFrom(
+                backgroundColor: p.primaryBtnBg,
+                foregroundColor: p.primaryBtnFg,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+              child: const Text(
+                'Hide',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
         ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text(_downloading ? 'Cancel' : 'Later'),
-        ),
-        if (_needsInstallPermission && _downloadedPath != null)
+      );
+    }
+
+    if (state is UpdateDownloadReady ||
+        state is UpdateDownloadNeedsPermission) {
+      final path = state is UpdateDownloadReady
+          ? state.filePath
+          : (state as UpdateDownloadNeedsPermission).filePath;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
           FilledButton.icon(
-            onPressed: () => _triggerInstall(_downloadedPath!),
+            onPressed: () async {
+              await appUpdaterService.installReadyApk(path, update);
+              if (appUpdaterService.downloadState.value
+                      is UpdateDownloadReady &&
+                  context.mounted) {
+                Navigator.of(context).pop();
+              }
+            },
+            style: FilledButton.styleFrom(
+              backgroundColor: p.primaryBtnBg,
+              foregroundColor: p.primaryBtnFg,
+            ),
             icon: const Icon(Icons.install_mobile_rounded, size: 18),
             label: const Text('Install Now'),
-          )
-        else
-          FilledButton.icon(
-            onPressed: _downloading ? null : _startDownloadAndInstall,
-            icon: const Icon(Icons.download_rounded, size: 18),
-            label: Text(_error != null ? 'Retry' : 'Update Now'),
           ),
+          const SizedBox(height: 6),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            style: TextButton.styleFrom(foregroundColor: p.muted),
+            child: const Text('Later'),
+          ),
+        ],
+      );
+    }
+
+    final isRetry = state is UpdateDownloadFailed;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FilledButton.icon(
+          onPressed: () => unawaited(appUpdaterService.startDownload(update)),
+          style: FilledButton.styleFrom(
+            backgroundColor: p.primaryBtnBg,
+            foregroundColor: p.primaryBtnFg,
+          ),
+          icon: const Icon(Icons.download_rounded, size: 18),
+          label: Text(isRetry ? 'Try Again' : 'Download Now'),
+        ),
+        const SizedBox(height: 6),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          style: TextButton.styleFrom(foregroundColor: p.muted),
+          child: const Text('Remind Me Later'),
+        ),
       ],
     );
   }

@@ -682,6 +682,47 @@ class _LoginPageState extends State<LoginPage> {
             ),
             Positioned(
               top: 12,
+              left: 16,
+              child: ValueListenableBuilder<AppUpdateInfo?>(
+                valueListenable: appUpdaterService.availableUpdate,
+                builder: (context, update, _) {
+                  if (update == null) return const SizedBox.shrink();
+                  return OutlinedButton.icon(
+                    onPressed: () => unawaited(
+                      showAppUpdateDialog(context, preloadedUpdate: update),
+                    ),
+                    icon: Icon(
+                      Icons.system_update_rounded,
+                      size: 14,
+                      color: p.infoText,
+                    ),
+                    label: const Text(
+                      'Update',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: p.infoText,
+                      backgroundColor: p.infoSoft,
+                      side: BorderSide(color: p.infoBorder),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            Positioned(
+              top: 12,
               right: 16,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -2532,10 +2573,36 @@ class _TeacherPageState extends State<TeacherPage>
             tooltip: 'Offline / Pending Attendance',
           ),
           if (!isActiveSession)
-            IconButton(
-              onPressed: () => unawaited(showAppUpdateDialog(context)),
-              icon: const Icon(Icons.system_update_outlined),
-              tooltip: 'Check for Updates',
+            ValueListenableBuilder<AppUpdateInfo?>(
+              valueListenable: appUpdaterService.availableUpdate,
+              builder: (context, update, _) => IconButton(
+                onPressed: () => unawaited(
+                  showAppUpdateDialog(context, preloadedUpdate: update),
+                ),
+                icon: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    const Icon(Icons.system_update_outlined),
+                    if (update != null)
+                      Positioned(
+                        right: -2,
+                        top: -2,
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: p.accent,
+                            shape: BoxShape.circle,
+                            border: Border.all(color: p.surface, width: 1),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                tooltip: update != null
+                    ? 'Update Available (${update.displayVersion})'
+                    : 'Check for Updates',
+              ),
             ),
           if (!isActiveSession)
             IconButton(

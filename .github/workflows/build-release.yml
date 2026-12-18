@@ -133,8 +133,7 @@ jobs:
             flutter build apk --release --split-per-abi \
               --target-platform android-arm64,android-arm \
               --build-name="${{ steps.version.outputs.version_name }}" \
-              --build-number="${{ steps.version.outputs.version_code }}" \
-              --dart-define="GITHUB_RELEASES_REPO=${{ github.repository }}" && break
+              --build-number="${{ steps.version.outputs.version_code }}" && break
             if [ "$attempt" -eq 2 ]; then
               exit 1
             fi
