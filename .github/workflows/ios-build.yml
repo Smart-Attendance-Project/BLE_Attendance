@@ -1,14 +1,6 @@
 name: iOS build
 
 on:
-  push:
-    branches:
-      - main
-      - ios-support
-  pull_request:
-    paths:
-      - "mobile/ble_attendance_mobile/**"
-      - ".github/workflows/ios-build.yml"
   workflow_dispatch:
 
 permissions:

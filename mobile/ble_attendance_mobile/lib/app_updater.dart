@@ -610,6 +610,7 @@ class AppUpdaterService {
   bool _autoCheckSucceeded = false;
   bool _autoPromptShown = false;
   Future<AppUpdateInfo?>? _inFlightAutoCheck;
+  String? lastCheckedSource;
 
   @visibleForTesting
   void resetAutoCheckStateForTesting() {
@@ -815,9 +816,13 @@ class AppUpdaterService {
     }
 
     if (!anySucceeded && lastError != null) {
+      lastCheckedSource = null;
       throw lastError;
     }
 
+    lastCheckedSource = best != null
+        ? 'Found ${best.displayVersion}'
+        : 'Checked ${visited.join(", ")}';
     availableUpdate.value = best;
     return best;
   }
@@ -1073,10 +1078,13 @@ Future<void> showAppUpdateDialog(
     final verLabel = localInfo != null && localInfo.versionCode != null
         ? 'v${localInfo.versionName}+${localInfo.versionCode}'
         : 'latest version';
+    final sourceNote = appUpdaterService.lastCheckedSource;
     showAppNotice(
       context,
       title: 'Up to Date',
-      message: 'You already have $verLabel installed.',
+      message: sourceNote != null
+          ? 'You already have $verLabel installed ($sourceNote).'
+          : 'You already have $verLabel installed.',
       kind: AppNoticeKind.success,
     );
     return;
