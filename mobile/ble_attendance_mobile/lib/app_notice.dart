@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'app_theme.dart';
+
 /// Semantic severity styles for [showAppNotice].
 enum AppNoticeKind { success, warning, error, info }
 
@@ -68,34 +70,34 @@ class _AppNoticePalette {
   final Color softBorder;
   final IconData icon;
 
-  static _AppNoticePalette of(AppNoticeKind kind) {
+  static _AppNoticePalette of(AppNoticeKind kind, AppPalette appPalette) {
     switch (kind) {
       case AppNoticeKind.success:
-        return const _AppNoticePalette(
-          accent: Color(0xFF15803D),
-          softBg: Color(0xFFF0FDF4),
-          softBorder: Color(0xFFBBF7D0),
+        return _AppNoticePalette(
+          accent: appPalette.emeraldText,
+          softBg: appPalette.emeraldSoft,
+          softBorder: appPalette.emeraldBorder,
           icon: Icons.check_circle_outline_rounded,
         );
       case AppNoticeKind.warning:
-        return const _AppNoticePalette(
-          accent: Color(0xFFB45309),
-          softBg: Color(0xFFFFFBEB),
-          softBorder: Color(0xFFFDE68A),
+        return _AppNoticePalette(
+          accent: appPalette.amberText,
+          softBg: appPalette.amberSoft,
+          softBorder: appPalette.amberBorder,
           icon: Icons.cloud_off_rounded,
         );
       case AppNoticeKind.error:
-        return const _AppNoticePalette(
-          accent: Color(0xFFB91C1C),
-          softBg: Color(0xFFFEF2F2),
-          softBorder: Color(0xFFFECACA),
+        return _AppNoticePalette(
+          accent: appPalette.crimsonText,
+          softBg: appPalette.crimsonSoft,
+          softBorder: appPalette.crimsonBorder,
           icon: Icons.error_outline_rounded,
         );
       case AppNoticeKind.info:
-        return const _AppNoticePalette(
-          accent: Color(0xFF1565C0),
-          softBg: Color(0xFFEFF4FF),
-          softBorder: Color(0xFFBFDBFE),
+        return _AppNoticePalette(
+          accent: appPalette.infoText,
+          softBg: appPalette.infoSoft,
+          softBorder: appPalette.infoBorder,
           icon: Icons.info_outline_rounded,
         );
     }
@@ -175,7 +177,8 @@ class _AppNoticeOverlayItemState extends State<_AppNoticeOverlayItem>
     final media = MediaQuery.of(context);
     final safeBottom = math.max(media.viewPadding.bottom, media.viewInsets.bottom);
     final bottom = safeBottom + widget.bottomOffset;
-    final palette = _AppNoticePalette.of(widget.kind);
+    final appPalette = context.palette;
+    final palette = _AppNoticePalette.of(widget.kind, appPalette);
 
     return Positioned(
       left: 14,
@@ -203,11 +206,11 @@ class _AppNoticeOverlayItemState extends State<_AppNoticeOverlayItem>
                   color: palette.softBg,
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(color: palette.accent, width: 1.5),
-                  boxShadow: const [
+                  boxShadow: [
                     BoxShadow(
-                      color: Color(0x280F294A),
+                      color: appPalette.shadow,
                       blurRadius: 18,
-                      offset: Offset(0, 8),
+                      offset: const Offset(0, 8),
                     ),
                   ],
                 ),
@@ -217,7 +220,7 @@ class _AppNoticeOverlayItemState extends State<_AppNoticeOverlayItem>
                       width: 34,
                       height: 34,
                       decoration: BoxDecoration(
-                        color: Colors.white,
+                        color: appPalette.surface,
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(color: palette.softBorder),
                       ),
@@ -244,10 +247,10 @@ class _AppNoticeOverlayItemState extends State<_AppNoticeOverlayItem>
                           const SizedBox(height: 2),
                           Text(
                             widget.message,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 11.5,
                               fontWeight: FontWeight.w600,
-                              color: Color(0xFF0F294A),
+                              color: appPalette.heading,
                               height: 1.32,
                             ),
                           ),

@@ -15,29 +15,13 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'app_notice.dart';
+import 'app_theme.dart';
 import 'attendance_ble_transport.dart';
 import 'face_registration_page.dart';
 import 'face_verification_dialog.dart';
 import 'offline_attendance_page.dart';
 
-// ---------------------------------------------------------------------------
-// Visual Theme Tokens (Locked Swiss-Editorial Material 3 Palette)
-// ---------------------------------------------------------------------------
-
-const Color kNavyPrimary = Color(0xFF0F294A);
-const Color kCobaltAccent = Color(0xFF1565C0);
-const Color kEmeraldSuccess = Color(0xFF15803D);
-const Color kEmeraldSoft = Color(0xFFF0FDF4);
-const Color kEmeraldBorder = Color(0xFFBBF7D0);
-const Color kAmberWarning = Color(0xFFB45309);
-const Color kAmberSoft = Color(0xFFFFFBEB);
-const Color kAmberBorder = Color(0xFFFDE68A);
-const Color kCrimsonDanger = Color(0xFFB91C1C);
-const Color kCrimsonSoft = Color(0xFFFEF2F2);
-const Color kCrimsonBorder = Color(0xFFFECACA);
-const Color kCanvasBg = Color(0xFFF6F8FB);
-const Color kBorderHairline = Color(0xFFE2E8F0);
-const Color kMutedSlate = Color(0xFF64748B);
+export 'app_theme.dart';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -70,7 +54,9 @@ const String kDefaultApiBaseUrl = String.fromEnvironment(
 // App entry point
 // ---------------------------------------------------------------------------
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await appThemeController.load();
   runApp(const BleAttendanceApp());
 }
 
@@ -79,69 +65,39 @@ class BleAttendanceApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = ColorScheme.fromSeed(
-      seedColor: kNavyPrimary,
-      primary: kNavyPrimary,
-      secondary: kCobaltAccent,
-      surface: Colors.white,
-      brightness: Brightness.light,
-    );
-    return MaterialApp(
-      title: 'BLE Attendance',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: colorScheme,
-        scaffoldBackgroundColor: kCanvasBg,
-        useMaterial3: true,
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: Colors.white,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: kBorderHairline),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: kBorderHairline),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: kCobaltAccent, width: 2),
-          ),
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: 14,
-          ),
-        ),
-        cardTheme: CardThemeData(
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: kBorderHairline),
-          ),
-          color: Colors.white,
-        ),
-        filledButtonTheme: FilledButtonThemeData(
-          style: FilledButton.styleFrom(
-            backgroundColor: kNavyPrimary,
-            foregroundColor: Colors.white,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-            ),
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            textStyle: const TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
-      ),
-      home: const LoginPage(),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: appThemeController,
+      builder: (context, mode, _) {
+        return MaterialApp(
+          title: 'BLE Attendance',
+          debugShowCheckedModeBanner: false,
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          themeMode: mode,
+          home: const LoginPage(),
+        );
+      },
     );
   }
 }
 
 enum AppRole { teacher, student }
+
+/// Extracts the mobile [AppRole] from a `/auth/login` JSON response.
+///
+/// Returns `null` when the backend role is missing or unsupported on mobile
+/// (such as `"admin"`).
+AppRole? resolveRoleFromLoginResponse(Map<String, dynamic> loginData) {
+  final rawRole = loginData['role']?.toString().trim().toLowerCase();
+  switch (rawRole) {
+    case 'teacher':
+      return AppRole.teacher;
+    case 'student':
+      return AppRole.student;
+    default:
+      return null;
+  }
+}
 
 // ===========================================================================
 // LOGIN PAGE
@@ -220,26 +176,34 @@ class _LoginPageState extends State<LoginPage> {
     });
     try {
       await _api.setBaseUrl(_serverUrlCtrl.text);
+      final identifier = _identifierCtrl.text.trim().toUpperCase();
       if (_isRegister) {
         await _api.register(
           fullName: _nameCtrl.text.trim(),
-          identifier: _identifierCtrl.text.trim().toUpperCase(),
+          identifier: identifier,
           password: _passwordCtrl.text,
           role: _role,
         );
       }
       final loginData = await _api.login(
-        identifier: _identifierCtrl.text.trim().toUpperCase(),
+        identifier: identifier,
         password: _passwordCtrl.text,
       );
+      final resolvedRole = resolveRoleFromLoginResponse(loginData);
+      if (resolvedRole == null) {
+        final rawRole = (loginData['role'] ?? 'unknown').toString();
+        throw Exception(
+          'Account role "$rawRole" is not supported in the mobile app.',
+        );
+      }
       final token = loginData['access_token'] as String;
       await _api.saveToken(token);
-      await _api.saveRole(_role.name);
+      await _api.saveRole(resolvedRole.name);
       // Save identifier for BLE advertising (student) or display (teacher)
-      await _api.saveIdentifier(_identifierCtrl.text.trim().toUpperCase());
+      await _api.saveIdentifier(identifier);
 
       // Save student's division IDs if they are a student
-      if (_role == AppRole.student) {
+      if (resolvedRole == AppRole.student) {
         final divIds = loginData['division_ids'] as List<dynamic>? ?? [];
         final divIdsStr = divIds.map((e) => e.toString()).join(',');
         final enrollments = loginData['enrollments'] as List<dynamic>? ?? [];
@@ -251,7 +215,7 @@ class _LoginPageState extends State<LoginPage> {
         );
       }
       if (!mounted) return;
-      if (_role == AppRole.teacher) {
+      if (resolvedRole == AppRole.teacher) {
         Navigator.of(context).pushReplacement(
           MaterialPageRoute(builder: (_) => TeacherPage(api: _api)),
         );
@@ -302,15 +266,17 @@ class _LoginPageState extends State<LoginPage> {
   Future<void> _openServerSettingsSheet() async {
     final tempCtrl = TextEditingController(text: _serverUrlCtrl.text);
     String? urlError;
+    final p = context.palette;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.white,
+      backgroundColor: p.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
+          final sheetPalette = ctx.palette;
           final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
           return Padding(
             padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + bottomInset),
@@ -323,24 +289,24 @@ class _LoginPageState extends State<LoginPage> {
                     width: 40,
                     height: 4,
                     decoration: BoxDecoration(
-                      color: const Color(0xFFCBD5E1),
+                      color: sheetPalette.borderStrong,
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
                 ),
                 const SizedBox(height: 16),
-                const Text(
+                Text(
                   'Server Configuration',
                   style: TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w800,
-                    color: kNavyPrimary,
+                    color: sheetPalette.heading,
                   ),
                 ),
                 const SizedBox(height: 4),
-                const Text(
+                Text(
                   'Change backend API endpoint if self-hosting.',
-                  style: TextStyle(fontSize: 13, color: kMutedSlate),
+                  style: TextStyle(fontSize: 13, color: sheetPalette.muted),
                 ),
                 const SizedBox(height: 16),
                 TextField(
@@ -366,7 +332,7 @@ class _LoginPageState extends State<LoginPage> {
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
-                          side: const BorderSide(color: Color(0xFFCBD5E1)),
+                          side: BorderSide(color: sheetPalette.borderStrong),
                         ),
                         child: const Text('Reset Default'),
                       ),
@@ -403,15 +369,15 @@ class _LoginPageState extends State<LoginPage> {
     tempCtrl.dispose();
   }
 
-  Widget _buildSlidingRoleToggle() {
+  Widget _buildSlidingRoleToggle(AppPalette p) {
     final isStudent = _role == AppRole.student;
     return Container(
       height: 46,
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
-        color: const Color(0xFFF1F5F9),
+        color: p.surfaceSubtle,
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: kBorderHairline),
+        border: Border.all(color: p.border),
       ),
       child: Stack(
         children: [
@@ -424,7 +390,7 @@ class _LoginPageState extends State<LoginPage> {
               heightFactor: 1,
               child: Container(
                 decoration: BoxDecoration(
-                  color: kNavyPrimary,
+                  color: p.primaryBtnBg,
                   borderRadius: BorderRadius.circular(20),
                 ),
               ),
@@ -450,7 +416,7 @@ class _LoginPageState extends State<LoginPage> {
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w700,
-                        color: isStudent ? Colors.white : kMutedSlate,
+                        color: isStudent ? p.primaryBtnFg : p.muted,
                       ),
                     ),
                   ),
@@ -474,7 +440,7 @@ class _LoginPageState extends State<LoginPage> {
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w700,
-                        color: !isStudent ? Colors.white : kMutedSlate,
+                        color: !isStudent ? p.primaryBtnFg : p.muted,
                       ),
                     ),
                   ),
@@ -489,8 +455,11 @@ class _LoginPageState extends State<LoginPage> {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.palette;
+    final brightness = Theme.of(context).brightness;
+    final isDark = brightness == Brightness.dark;
     return Scaffold(
-      backgroundColor: kCanvasBg,
+      backgroundColor: p.canvasBg,
       body: SafeArea(
         child: Stack(
           children: [
@@ -508,68 +477,75 @@ class _LoginPageState extends State<LoginPage> {
                         height: 72,
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: Colors.white,
+                          color: p.surface,
                           borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: kBorderHairline),
+                          border: Border.all(color: p.border),
                         ),
                         child: Image.asset(
                           'assets/ble_logo.png',
                           fit: BoxFit.contain,
-                          errorBuilder: (context, error, stackTrace) =>
-                              const Icon(
-                                Icons.school_rounded,
-                                color: kNavyPrimary,
-                                size: 34,
-                              ),
+                          errorBuilder: (context, error, stackTrace) => Icon(
+                            Icons.school_rounded,
+                            color: p.heading,
+                            size: 34,
+                          ),
                         ),
                       ),
                       const SizedBox(height: 16),
-                      const Text(
+                      Text(
                         'BLE Attendance',
                         style: TextStyle(
                           fontSize: 26,
                           fontWeight: FontWeight.w800,
-                          color: kNavyPrimary,
+                          color: p.heading,
                           letterSpacing: -0.3,
                         ),
                       ),
                       const SizedBox(height: 4),
-                      const Text(
-                        'Sign in to continue',
-                        style: TextStyle(fontSize: 14, color: kMutedSlate),
+                      Text(
+                        _isRegister
+                            ? 'Create a student or teacher account'
+                            : 'Sign in with your ID and password',
+                        style: TextStyle(fontSize: 14, color: p.muted),
                       ),
                       const SizedBox(height: 28),
 
                       // Clean Login Card
                       Container(
                         decoration: BoxDecoration(
-                          color: Colors.white,
+                          color: p.surface,
                           borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: kBorderHairline),
+                          border: Border.all(color: p.border),
                         ),
                         padding: const EdgeInsets.all(22),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            _buildSlidingRoleToggle(),
-                            const SizedBox(height: 20),
                             AnimatedSize(
                               duration: const Duration(milliseconds: 220),
                               curve: Curves.easeOutCubic,
                               child: _isRegister
-                                  ? Padding(
-                                      padding: const EdgeInsets.only(
-                                        bottom: 12,
-                                      ),
-                                      child: TextField(
-                                        controller: _nameCtrl,
-                                        decoration: const InputDecoration(
-                                          labelText: 'Full name',
-                                          prefixIcon: Icon(
-                                            Icons.badge_outlined,
+                                  ? Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        _buildSlidingRoleToggle(p),
+                                        const SizedBox(height: 16),
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            bottom: 12,
+                                          ),
+                                          child: TextField(
+                                            controller: _nameCtrl,
+                                            decoration: const InputDecoration(
+                                              labelText: 'Full name',
+                                              prefixIcon: Icon(
+                                                Icons.badge_outlined,
+                                              ),
+                                            ),
                                           ),
                                         ),
-                                      ),
+                                      ],
                                     )
                                   : const SizedBox.shrink(),
                             ),
@@ -582,9 +558,11 @@ class _LoginPageState extends State<LoginPage> {
                                 }
                               },
                               decoration: InputDecoration(
-                                labelText: _role == AppRole.teacher
-                                    ? 'Teacher ID (e.g. T001)'
-                                    : 'Student ID (e.g. 25CE001)',
+                                labelText: !_isRegister
+                                    ? 'User ID (e.g. 25CE001 or T001)'
+                                    : (_role == AppRole.teacher
+                                        ? 'Teacher ID (e.g. T001)'
+                                        : 'Student ID (e.g. 25CE001)'),
                                 prefixIcon: const Icon(Icons.fingerprint),
                               ),
                             ),
@@ -608,7 +586,7 @@ class _LoginPageState extends State<LoginPage> {
                                     _obscurePassword
                                         ? Icons.visibility_outlined
                                         : Icons.visibility_off_outlined,
-                                    color: kMutedSlate,
+                                    color: p.muted,
                                   ),
                                 ),
                               ),
@@ -621,16 +599,16 @@ class _LoginPageState extends State<LoginPage> {
                                   vertical: 10,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: kCrimsonSoft,
+                                  color: p.crimsonSoft,
                                   borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(color: kCrimsonBorder),
+                                  border: Border.all(color: p.crimsonBorder),
                                 ),
                                 child: Text(
                                   _inlineError!,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,
-                                    color: kCrimsonDanger,
+                                    color: p.crimsonText,
                                   ),
                                 ),
                               ),
@@ -639,12 +617,12 @@ class _LoginPageState extends State<LoginPage> {
                             FilledButton(
                               onPressed: _loading || !_ready ? null : _submit,
                               child: _loading
-                                  ? const SizedBox(
+                                  ? SizedBox(
                                       height: 20,
                                       width: 20,
                                       child: CircularProgressIndicator(
                                         strokeWidth: 2,
-                                        color: Colors.white,
+                                        color: p.primaryBtnFg,
                                       ),
                                     )
                                   : Text(
@@ -662,7 +640,7 @@ class _LoginPageState extends State<LoginPage> {
                                       _inlineError = null;
                                     }),
                               style: TextButton.styleFrom(
-                                foregroundColor: kCobaltAccent,
+                                foregroundColor: p.accent,
                               ),
                               child: Text(
                                 _isRegister
@@ -681,24 +659,55 @@ class _LoginPageState extends State<LoginPage> {
             Positioned(
               top: 12,
               right: 16,
-              child: OutlinedButton.icon(
-                onPressed: _openServerSettingsSheet,
-                icon: const Icon(Icons.dns_outlined, size: 15),
-                label: const Text('Server', style: TextStyle(fontSize: 12)),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: kNavyPrimary,
-                  backgroundColor: Colors.white,
-                  side: const BorderSide(color: kBorderHairline),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Tooltip(
+                    message:
+                        isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode',
+                    child: OutlinedButton(
+                      onPressed: () =>
+                          appThemeController.toggleFromBrightness(brightness),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: p.heading,
+                        backgroundColor: p.surface,
+                        side: BorderSide(color: p.border),
+                        padding: const EdgeInsets.all(7),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                      ),
+                      child: Icon(
+                        isDark
+                            ? Icons.light_mode_outlined
+                            : Icons.dark_mode_outlined,
+                        size: 16,
+                      ),
+                    ),
                   ),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(20),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: _openServerSettingsSheet,
+                    icon: const Icon(Icons.dns_outlined, size: 15),
+                    label: const Text('Server', style: TextStyle(fontSize: 12)),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: p.heading,
+                      backgroundColor: p.surface,
+                      side: BorderSide(color: p.border),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
             ),
           ],
@@ -1730,14 +1739,17 @@ class _TeacherPageState extends State<TeacherPage>
       liveCounts.total - verifiedCount - pendingCount,
     );
 
+    final p = context.palette;
     final action = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.white,
+      backgroundColor: p.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => SafeArea(
+      builder: (ctx) {
+        final sp = ctx.palette;
+        return SafeArea(
         top: false,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
@@ -1750,18 +1762,18 @@ class _TeacherPageState extends State<TeacherPage>
                   width: 40,
                   height: 4,
                   decoration: BoxDecoration(
-                    color: const Color(0xFFCBD5E1),
+                    color: sp.borderStrong,
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
               ),
               const SizedBox(height: 16),
-              const Text(
+              Text(
                 'End Lecture Session?',
                 style: TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.w800,
-                  color: kNavyPrimary,
+                  color: sp.heading,
                 ),
               ),
               const SizedBox(height: 4),
@@ -1769,7 +1781,7 @@ class _TeacherPageState extends State<TeacherPage>
                 _activeDivisionLabel != null && _activeDivisionLabel!.isNotEmpty
                     ? '${_activeSubjectName ?? "Lecture"} · $_activeDivisionLabel'
                     : (_activeSubjectName ?? 'Lecture'),
-                style: const TextStyle(fontSize: 13, color: kMutedSlate),
+                style: TextStyle(fontSize: 13, color: sp.muted),
               ),
               const SizedBox(height: 14),
               Row(
@@ -1778,9 +1790,9 @@ class _TeacherPageState extends State<TeacherPage>
                     child: _SheetStatTile(
                       count: verifiedCount,
                       label: 'Verified',
-                      textColor: kEmeraldSuccess,
-                      bgColor: kEmeraldSoft,
-                      borderColor: kEmeraldBorder,
+                      textColor: sp.emeraldText,
+                      bgColor: sp.emeraldSoft,
+                      borderColor: sp.emeraldBorder,
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1788,9 +1800,9 @@ class _TeacherPageState extends State<TeacherPage>
                     child: _SheetStatTile(
                       count: pendingCount,
                       label: 'Pending',
-                      textColor: kAmberWarning,
-                      bgColor: kAmberSoft,
-                      borderColor: kAmberBorder,
+                      textColor: sp.amberText,
+                      bgColor: sp.amberSoft,
+                      borderColor: sp.amberBorder,
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1798,9 +1810,9 @@ class _TeacherPageState extends State<TeacherPage>
                     child: _SheetStatTile(
                       count: absentCount,
                       label: 'Absent',
-                      textColor: const Color(0xFF475569),
-                      bgColor: const Color(0xFFF8FAFC),
-                      borderColor: kBorderHairline,
+                      textColor: sp.body,
+                      bgColor: sp.surfaceSubtle,
+                      borderColor: sp.border,
                     ),
                   ),
                 ],
@@ -1810,19 +1822,19 @@ class _TeacherPageState extends State<TeacherPage>
                 Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: kAmberSoft,
+                    color: sp.amberSoft,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: kAmberBorder),
+                    border: Border.all(color: sp.amberBorder),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         'Pending Face Verification ($pendingCount student${pendingCount == 1 ? '' : 's'}):',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          color: Color(0xFF92400E),
+                          color: sp.amberBannerText,
                         ),
                       ),
                       const SizedBox(height: 8),
@@ -1831,9 +1843,9 @@ class _TeacherPageState extends State<TeacherPage>
                         child: ListView.separated(
                           shrinkWrap: true,
                           itemCount: unverifiedPresent.length,
-                          separatorBuilder: (_, _) => const Divider(
+                          separatorBuilder: (_, _) => Divider(
                             height: 10,
-                            color: Color(0x66FDE68A),
+                            color: sp.amberDivider,
                           ),
                           itemBuilder: (_, index) {
                             final t = unverifiedPresent[index];
@@ -1846,21 +1858,23 @@ class _TeacherPageState extends State<TeacherPage>
                                       _studentNames[t.studentId],
                                     ),
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
-                                      color: Color(0xFF78350F),
+                                      color: sp.amberBannerText,
                                     ),
                                   ),
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
                                   '${t.hits} / $_globalTotalHits hits',
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.w600,
-                                    color: kAmberWarning,
-                                    fontFeatures: [FontFeature.tabularFigures()],
+                                    color: sp.amberText,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
                                   ),
                                 ),
                               ],
@@ -1879,8 +1893,8 @@ class _TeacherPageState extends State<TeacherPage>
                     child: OutlinedButton(
                       onPressed: () => Navigator.pop(ctx, 'keep'),
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: kNavyPrimary,
-                        side: const BorderSide(color: Color(0xFFCBD5E1)),
+                        foregroundColor: sp.heading,
+                        side: BorderSide(color: sp.borderStrong),
                         padding: const EdgeInsets.symmetric(vertical: 13),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
@@ -1897,7 +1911,7 @@ class _TeacherPageState extends State<TeacherPage>
                     child: FilledButton(
                       onPressed: () => Navigator.pop(ctx, 'end'),
                       style: FilledButton.styleFrom(
-                        backgroundColor: kCrimsonDanger,
+                        backgroundColor: sp.crimsonText,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(vertical: 13),
                       ),
@@ -1914,7 +1928,8 @@ class _TeacherPageState extends State<TeacherPage>
             ],
           ),
         ),
-      ),
+      );
+      },
     );
     if (action != 'end') return;
 
@@ -2381,32 +2396,35 @@ class _TeacherPageState extends State<TeacherPage>
 
   @override
   Widget build(BuildContext context) {
+    final p = context.palette;
+    final brightness = Theme.of(context).brightness;
+    final isDark = brightness == Brightness.dark;
     final sortedStudents = _studentTallies.values.toList()
       ..sort((a, b) => a.studentId.compareTo(b.studentId));
     final pendingCount = _pendingAttendances.length;
     final bool isActiveSession = _sessionId != null;
 
     return Scaffold(
-      backgroundColor: kCanvasBg,
+      backgroundColor: p.canvasBg,
       appBar: AppBar(
-        backgroundColor: Colors.white,
-        foregroundColor: kNavyPrimary,
-        surfaceTintColor: Colors.white,
+        backgroundColor: p.surface,
+        foregroundColor: p.heading,
+        surfaceTintColor: Colors.transparent,
         elevation: 0,
         titleSpacing: 16,
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(1),
-          child: Divider(height: 1, thickness: 1, color: kBorderHairline),
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(height: 1, thickness: 1, color: p.border),
         ),
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
+            Text(
               'Teacher Dashboard',
               style: TextStyle(
                 fontWeight: FontWeight.w800,
                 fontSize: 18,
-                color: kNavyPrimary,
+                color: p.heading,
               ),
             ),
             Text(
@@ -2417,13 +2435,21 @@ class _TeacherPageState extends State<TeacherPage>
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
                 color: isActiveSession && _finalizationOpen
-                    ? kEmeraldSuccess
-                    : kMutedSlate,
+                    ? p.emeraldText
+                    : p.muted,
               ),
             ),
           ],
         ),
         actions: [
+          IconButton(
+            onPressed: () =>
+                appThemeController.toggleFromBrightness(brightness),
+            icon: Icon(
+              isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+            ),
+            tooltip: isDark ? 'Light Mode' : 'Dark Mode',
+          ),
           IconButton(
             onPressed: () {
               Navigator.push(
@@ -2445,7 +2471,7 @@ class _TeacherPageState extends State<TeacherPage>
                   pendingCount > 0
                       ? Icons.cloud_off_rounded
                       : Icons.cloud_queue_rounded,
-                  color: pendingCount > 0 ? kNavyPrimary : kMutedSlate,
+                  color: pendingCount > 0 ? p.heading : p.muted,
                 ),
                 if (pendingCount > 0)
                   Positioned(
@@ -2457,9 +2483,9 @@ class _TeacherPageState extends State<TeacherPage>
                         vertical: 1,
                       ),
                       decoration: BoxDecoration(
-                        color: kAmberWarning,
+                        color: p.amberText,
                         borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.white, width: 1.5),
+                        border: Border.all(color: p.surface, width: 1.5),
                       ),
                       child: Text(
                         '$pendingCount',
@@ -2496,6 +2522,7 @@ class _TeacherPageState extends State<TeacherPage>
   }
 
   Widget _buildPreSessionBody() {
+    final p = context.palette;
     final isLabSelected =
         _selectedSlot != null &&
         ((_selectedSlot!['subject_type']?.toString() == 'lab') ||
@@ -2508,19 +2535,19 @@ class _TeacherPageState extends State<TeacherPage>
         Expanded(
           child: RefreshIndicator(
             onRefresh: _refreshDashboard,
-            color: kNavyPrimary,
+            color: p.accent,
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
               children: [
                 Text(
                   "TODAY'S SCHEDULE (${_todaySlots.length})",
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: kMutedSlate,
+                    color: p.muted,
                     letterSpacing: 0.6,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -2531,30 +2558,30 @@ class _TeacherPageState extends State<TeacherPage>
                       vertical: 32,
                     ),
                     decoration: BoxDecoration(
-                      color: Colors.white,
+                      color: p.surface,
                       borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: kBorderHairline),
+                      border: Border.all(color: p.border),
                     ),
-                    child: const Column(
+                    child: Column(
                       children: [
                         Icon(
                           Icons.event_busy_rounded,
                           size: 38,
-                          color: Color(0xFF94A3B8),
+                          color: p.subtleText,
                         ),
-                        SizedBox(height: 10),
+                        const SizedBox(height: 10),
                         Text(
                           'No classes scheduled today',
                           style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w700,
-                            color: kNavyPrimary,
+                            color: p.heading,
                           ),
                         ),
-                        SizedBox(height: 4),
+                        const SizedBox(height: 4),
                         Text(
                           'Pull down or tap Refresh to check updates',
-                          style: TextStyle(fontSize: 12, color: kMutedSlate),
+                          style: TextStyle(fontSize: 12, color: p.muted),
                         ),
                       ],
                     ),
@@ -2599,8 +2626,8 @@ class _TeacherPageState extends State<TeacherPage>
                                           ? FontWeight.w800
                                           : FontWeight.w600,
                                       color: isEarlier
-                                          ? const Color(0xFF94A3B8)
-                                          : kNavyPrimary,
+                                          ? p.subtleText
+                                          : p.heading,
                                       fontFeatures: const [
                                         FontFeature.tabularFigures(),
                                       ],
@@ -2615,8 +2642,8 @@ class _TeacherPageState extends State<TeacherPage>
                                         vertical: 6,
                                       ),
                                       color: isSelected
-                                          ? kCobaltAccent
-                                          : const Color(0xFFCBD5E1),
+                                          ? p.accent
+                                          : p.borderStrong,
                                     ),
                                   ),
                               ],
@@ -2641,15 +2668,15 @@ class _TeacherPageState extends State<TeacherPage>
                                   padding: const EdgeInsets.all(14),
                                   decoration: BoxDecoration(
                                     color: isSelected
-                                        ? const Color(0xFFEFF4FF)
+                                        ? p.infoSoft
                                         : (isEarlier
-                                            ? const Color(0xFFF1F5F9)
-                                            : Colors.white),
+                                            ? p.surfaceSubtle
+                                            : p.surface),
                                     borderRadius: BorderRadius.circular(16),
                                     border: Border.all(
                                       color: isSelected
-                                          ? kNavyPrimary
-                                          : kBorderHairline,
+                                          ? p.accent
+                                          : p.border,
                                       width: isSelected ? 2 : 1,
                                     ),
                                   ),
@@ -2674,7 +2701,7 @@ class _TeacherPageState extends State<TeacherPage>
                                                       vertical: 2,
                                                     ),
                                                 decoration: BoxDecoration(
-                                                  color: kCobaltAccent,
+                                                  color: p.primaryBtnBg,
                                                   borderRadius:
                                                       BorderRadius.circular(20),
                                                 ),
@@ -2698,9 +2725,7 @@ class _TeacherPageState extends State<TeacherPage>
                                                       vertical: 2,
                                                     ),
                                                 decoration: BoxDecoration(
-                                                  color: const Color(
-                                                    0xFFE2E8F0,
-                                                  ),
+                                                  color: p.surfaceSubtle,
                                                   borderRadius:
                                                       BorderRadius.circular(20),
                                                 ),
@@ -2708,8 +2733,8 @@ class _TeacherPageState extends State<TeacherPage>
                                                   slotBatch != null
                                                       ? 'LAB · $slotBatch'
                                                       : 'LAB',
-                                                  style: const TextStyle(
-                                                    color: kNavyPrimary,
+                                                  style: TextStyle(
+                                                    color: p.heading,
                                                     fontSize: 10,
                                                     fontWeight: FontWeight.w700,
                                                   ),
@@ -2723,16 +2748,14 @@ class _TeacherPageState extends State<TeacherPage>
                                                       vertical: 2,
                                                     ),
                                                 decoration: BoxDecoration(
-                                                  color: const Color(
-                                                    0xFFE2E8F0,
-                                                  ),
+                                                  color: p.surfaceSubtle,
                                                   borderRadius:
                                                       BorderRadius.circular(20),
                                                 ),
-                                                child: const Text(
+                                                child: Text(
                                                   'Earlier',
                                                   style: TextStyle(
-                                                    color: kMutedSlate,
+                                                    color: p.muted,
                                                     fontSize: 10,
                                                     fontWeight: FontWeight.w700,
                                                   ),
@@ -2740,9 +2763,9 @@ class _TeacherPageState extends State<TeacherPage>
                                               ),
                                             const Spacer(),
                                             if (isSelected)
-                                              const Icon(
+                                              Icon(
                                                 Icons.check_circle_rounded,
-                                                color: kNavyPrimary,
+                                                color: p.accent,
                                                 size: 20,
                                               ),
                                           ],
@@ -2754,10 +2777,10 @@ class _TeacherPageState extends State<TeacherPage>
                                           const SizedBox(height: 6),
                                         Text(
                                           '${slot['subject_name']}',
-                                          style: const TextStyle(
+                                          style: TextStyle(
                                             fontWeight: FontWeight.w800,
                                             fontSize: 15,
-                                            color: kNavyPrimary,
+                                            color: p.heading,
                                           ),
                                         ),
                                         const SizedBox(height: 4),
@@ -2771,9 +2794,9 @@ class _TeacherPageState extends State<TeacherPage>
                                             if (rosterCount > 0)
                                               '$rosterCount students',
                                           ].join(' · '),
-                                          style: const TextStyle(
+                                          style: TextStyle(
                                             fontSize: 12,
-                                            color: kMutedSlate,
+                                            color: p.muted,
                                             fontFeatures: [
                                               FontFeature.tabularFigures(),
                                             ],
@@ -2830,9 +2853,9 @@ class _TeacherPageState extends State<TeacherPage>
         ),
         // Pinned Bottom Start Dock
         Container(
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            border: Border(top: BorderSide(color: kBorderHairline)),
+          decoration: BoxDecoration(
+            color: p.surface,
+            border: Border(top: BorderSide(color: p.border)),
           ),
           child: SafeArea(
             top: false,
@@ -2849,10 +2872,10 @@ class _TeacherPageState extends State<TeacherPage>
                         'Selected: ${_selectedSlot!['subject_name']}',
                         textAlign: TextAlign.center,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: kMutedSlate,
+                          color: p.muted,
                         ),
                       ),
                     ),
@@ -2921,12 +2944,12 @@ class _TeacherPageState extends State<TeacherPage>
       }
     }).toList();
 
+    final p = context.palette;
     final arcNumerator = _finalizationOpen ? verifiedCount : detectedCount;
     final double arcProgress = totalClassCount > 0
         ? (arcNumerator / totalClassCount).clamp(0.0, 1.0)
         : 0.0;
-    final Color arcColor =
-        _finalizationOpen ? kEmeraldSuccess : kCobaltAccent;
+    final Color arcColor = _finalizationOpen ? p.emeraldText : p.accent;
 
     final subtitleParts = <String>[
       if (_activeSubjectCode != null && _activeSubjectCode!.isNotEmpty)
@@ -2949,9 +2972,9 @@ class _TeacherPageState extends State<TeacherPage>
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: p.surface,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: kBorderHairline),
+                  border: Border.all(color: p.border),
                 ),
                 child: Row(
                   children: [
@@ -2961,19 +2984,19 @@ class _TeacherPageState extends State<TeacherPage>
                         children: [
                           Text(
                             _activeSubjectName ?? 'Lecture',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w800,
-                              color: kNavyPrimary,
+                              color: p.heading,
                             ),
                           ),
                           if (subtitleParts.isNotEmpty) ...[
                             const SizedBox(height: 2),
                             Text(
                               subtitleParts.join(' · '),
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
-                                color: kMutedSlate,
+                                color: p.muted,
                               ),
                             ),
                           ],
@@ -2987,14 +3010,12 @@ class _TeacherPageState extends State<TeacherPage>
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: _finalizationOpen
-                            ? kEmeraldSoft
-                            : const Color(0xFFEFF4FF),
+                        color: _finalizationOpen ? p.emeraldSoft : p.infoSoft,
                         borderRadius: BorderRadius.circular(20),
                         border: Border.all(
                           color: _finalizationOpen
-                              ? kEmeraldBorder
-                              : const Color(0xFFBFDBFE),
+                              ? p.emeraldBorder
+                              : p.infoBorder,
                         ),
                       ),
                       child: Row(
@@ -3003,8 +3024,8 @@ class _TeacherPageState extends State<TeacherPage>
                           _LivePulseDot(
                             active: _isAdvertising,
                             color: _finalizationOpen
-                                ? kEmeraldSuccess
-                                : kCobaltAccent,
+                                ? p.emeraldText
+                                : p.infoText,
                           ),
                           const SizedBox(width: 6),
                           Text(
@@ -3013,8 +3034,8 @@ class _TeacherPageState extends State<TeacherPage>
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
                               color: _finalizationOpen
-                                  ? kEmeraldSuccess
-                                  : kCobaltAccent,
+                                  ? p.emeraldText
+                                  : p.infoText,
                               fontFeatures: const [
                                 FontFeature.tabularFigures(),
                               ],
@@ -3032,9 +3053,9 @@ class _TeacherPageState extends State<TeacherPage>
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: p.surface,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: kBorderHairline),
+                  border: Border.all(color: p.border),
                 ),
                 child: Row(
                   children: [
@@ -3052,7 +3073,7 @@ class _TeacherPageState extends State<TeacherPage>
                               painter: _CircularArcPainter(
                                 progress: value,
                                 activeColor: arcColor,
-                                trackColor: kBorderHairline,
+                                trackColor: p.border,
                                 strokeWidth: 6.5,
                               ),
                             ),
@@ -3063,8 +3084,8 @@ class _TeacherPageState extends State<TeacherPage>
                                   fontSize: 13,
                                   fontWeight: FontWeight.w800,
                                   color: _finalizationOpen
-                                      ? kEmeraldSuccess
-                                      : kNavyPrimary,
+                                      ? p.emeraldText
+                                      : p.heading,
                                   fontFeatures: const [
                                     FontFeature.tabularFigures(),
                                   ],
@@ -3084,11 +3105,13 @@ class _TeacherPageState extends State<TeacherPage>
                             _finalizationOpen
                                 ? '$verifiedCount Verified'
                                 : '$detectedCount Detected in Range',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w800,
-                              color: kNavyPrimary,
-                              fontFeatures: [FontFeature.tabularFigures()],
+                              color: p.heading,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                           const SizedBox(height: 4),
@@ -3096,10 +3119,12 @@ class _TeacherPageState extends State<TeacherPage>
                             _finalizationOpen
                                 ? '$pendingCount pending · $lowCount below 75%'
                                 : '$eligibleCount eligible (≥75%) · $lowCount low',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12,
-                              color: kMutedSlate,
-                              fontFeatures: [FontFeature.tabularFigures()],
+                              color: p.muted,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                         ],
@@ -3177,7 +3202,7 @@ class _TeacherPageState extends State<TeacherPage>
                     sortedStudents.isEmpty
                         ? 'Waiting for students…'
                         : 'No students in this filter',
-                    style: const TextStyle(color: kMutedSlate, fontSize: 13),
+                    style: TextStyle(color: p.muted, fontSize: 13),
                   ),
                 )
               : ListView.separated(
@@ -3191,8 +3216,8 @@ class _TeacherPageState extends State<TeacherPage>
                         : 0.0;
                     final verified = isVerifiedStudent(s);
 
-                    Color rowBg = Colors.white;
-                    Color rowBorder = kBorderHairline;
+                    Color rowBg = p.surface;
+                    Color rowBorder = p.border;
                     String? pillText;
                     Color? pillTextColor;
                     Color? pillBg;
@@ -3200,22 +3225,22 @@ class _TeacherPageState extends State<TeacherPage>
 
                     if (_finalizationOpen) {
                       if (verified) {
-                        rowBg = kEmeraldSoft;
-                        rowBorder = kEmeraldBorder;
+                        rowBg = p.emeraldSoft;
+                        rowBorder = p.emeraldBorder;
                         pillText = 'Verified ✓';
                         pillTextColor = Colors.white;
                         pillBg = kEmeraldSuccess;
                         pillBorder = kEmeraldSuccess;
                       } else if (ratio < 0.75) {
                         pillText = 'Below 75%';
-                        pillTextColor = kCrimsonDanger;
-                        pillBg = kCrimsonSoft;
-                        pillBorder = kCrimsonBorder;
+                        pillTextColor = p.crimsonText;
+                        pillBg = p.crimsonSoft;
+                        pillBorder = p.crimsonBorder;
                       } else {
                         pillText = 'Pending';
-                        pillTextColor = kAmberWarning;
-                        pillBg = kAmberSoft;
-                        pillBorder = kAmberBorder;
+                        pillTextColor = p.amberText;
+                        pillBg = p.amberSoft;
+                        pillBorder = p.amberBorder;
                       }
                     }
 
@@ -3241,19 +3266,19 @@ class _TeacherPageState extends State<TeacherPage>
                                     _studentNames[s.studentId],
                                   ),
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontWeight: FontWeight.w700,
                                     fontSize: 14,
-                                    color: kNavyPrimary,
+                                    color: p.heading,
                                   ),
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
                                   '${s.hits} / $_globalTotalHits hits',
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 12,
-                                    color: kMutedSlate,
-                                    fontFeatures: [
+                                    color: p.muted,
+                                    fontFeatures: const [
                                       FontFeature.tabularFigures(),
                                     ],
                                   ),
@@ -3290,10 +3315,10 @@ class _TeacherPageState extends State<TeacherPage>
                             child: CircularProgressIndicator(
                               value: ratio,
                               strokeWidth: 3,
-                              backgroundColor: kBorderHairline,
+                              backgroundColor: p.border,
                               color: ratio >= 0.75
-                                  ? kEmeraldSuccess
-                                  : Colors.orange,
+                                  ? p.emeraldText
+                                  : p.amberText,
                             ),
                           ),
                         ],
@@ -3305,9 +3330,9 @@ class _TeacherPageState extends State<TeacherPage>
 
         // 5) Pinned Bottom CTA Dock
         Container(
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            border: Border(top: BorderSide(color: kBorderHairline)),
+          decoration: BoxDecoration(
+            color: p.surface,
+            border: Border(top: BorderSide(color: p.border)),
           ),
           child: SafeArea(
             top: false,
@@ -3321,7 +3346,7 @@ class _TeacherPageState extends State<TeacherPage>
                     )
                   : FilledButton.icon(
                       style: FilledButton.styleFrom(
-                        backgroundColor: kCrimsonDanger,
+                        backgroundColor: p.crimsonText,
                         foregroundColor: Colors.white,
                       ),
                       onPressed: _loading ? null : _endSession,
@@ -3342,20 +3367,21 @@ class _MetaPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.palette;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: p.surface,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: const Color(0xFFCBD5E1)),
+        border: Border.all(color: p.borderStrong),
       ),
       child: Text(
         label,
-        style: const TextStyle(
+        style: TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w700,
-          color: kNavyPrimary,
-          fontFeatures: [FontFeature.tabularFigures()],
+          color: p.heading,
+          fontFeatures: const [FontFeature.tabularFigures()],
         ),
       ),
     );
@@ -3375,6 +3401,7 @@ class _FilterChipPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.palette;
     return InkWell(
       onTap: () {
         HapticFeedback.selectionClick();
@@ -3385,10 +3412,10 @@ class _FilterChipPill extends StatelessWidget {
         duration: const Duration(milliseconds: 160),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         decoration: BoxDecoration(
-          color: selected ? kNavyPrimary : Colors.white,
+          color: selected ? p.primaryBtnBg : p.surface,
           borderRadius: BorderRadius.circular(20),
           border: Border.all(
-            color: selected ? kNavyPrimary : kBorderHairline,
+            color: selected ? p.primaryBtnBg : p.border,
           ),
         ),
         child: Text(
@@ -3396,7 +3423,7 @@ class _FilterChipPill extends StatelessWidget {
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w700,
-            color: selected ? Colors.white : const Color(0xFF475569),
+            color: selected ? p.primaryBtnFg : p.body,
             fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),
@@ -4395,7 +4422,10 @@ class _StudentPageState extends State<StudentPage>
                 const SizedBox(height: 10),
                 Text(
                   error!,
-                  style: const TextStyle(color: Colors.red, fontSize: 13),
+                  style: TextStyle(
+                    color: ctx.palette.crimsonText,
+                    fontSize: 13,
+                  ),
                 ),
               ],
             ],
@@ -4443,13 +4473,16 @@ class _StudentPageState extends State<StudentPage>
 
   @override
   Widget build(BuildContext context) {
+    final p = context.palette;
+    final brightness = Theme.of(context).brightness;
+    final isDark = brightness == Brightness.dark;
     final hasLecture = _lectureDetected || _subject != null;
     final proximityText = _proximityOk == null
         ? 'Searching…'
         : (_proximityOk! ? 'In Range' : 'Out of Range');
     final proximityColor = _proximityOk == null
-        ? const Color(0xFF475569)
-        : (_proximityOk! ? kEmeraldSuccess : kCrimsonDanger);
+        ? p.body
+        : (_proximityOk! ? p.emeraldText : p.crimsonText);
 
     final statusValue = _biometricDone
         ? 'Verified'
@@ -4457,12 +4490,12 @@ class _StudentPageState extends State<StudentPage>
             ? 'Scan Ready'
             : (hasLecture ? 'In Class' : 'Standby');
     final statusColor = _biometricDone
-        ? kEmeraldSuccess
-        : (_finalizationOpen ? kCobaltAccent : kNavyPrimary);
+        ? p.emeraldText
+        : (_finalizationOpen ? p.accent : p.heading);
 
     final stageBorderColor = _biometricDone
-        ? kEmeraldSuccess
-        : (_finalizationOpen ? kCobaltAccent : kBorderHairline);
+        ? p.emeraldText
+        : (_finalizationOpen ? p.accent : p.border);
     final stageBorderWidth = (_biometricDone || _finalizationOpen) ? 2.0 : 1.0;
 
     final studentIdLabel = (_studentIdentifier != null &&
@@ -4471,23 +4504,23 @@ class _StudentPageState extends State<StudentPage>
         : (_advertising ? 'Broadcasting' : '—');
 
     return Scaffold(
-      backgroundColor: kCanvasBg,
+      backgroundColor: p.canvasBg,
       appBar: AppBar(
-        backgroundColor: Colors.white,
-        foregroundColor: kNavyPrimary,
+        backgroundColor: p.surface,
+        foregroundColor: p.heading,
         elevation: 0,
         scrolledUnderElevation: 0,
         surfaceTintColor: Colors.transparent,
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(1),
-          child: Divider(height: 1, thickness: 1, color: kBorderHairline),
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(height: 1, thickness: 1, color: p.border),
         ),
-        title: const Text(
+        title: Text(
           'Student Dashboard',
           style: TextStyle(
             fontSize: 18,
             fontWeight: FontWeight.w700,
-            color: kNavyPrimary,
+            color: p.heading,
           ),
         ),
         actions: [
@@ -4504,24 +4537,27 @@ class _StudentPageState extends State<StudentPage>
                 bottomOffset: _biometricDone ? 24 : 86,
               );
             },
-            icon: const Icon(Icons.refresh_rounded, color: kNavyPrimary),
+            icon: Icon(Icons.refresh_rounded, color: p.heading),
             tooltip: 'Refresh',
           ),
           PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert_rounded, color: kNavyPrimary),
+            icon: Icon(Icons.more_vert_rounded, color: p.heading),
             tooltip: 'Account & Settings',
-            color: Colors.white,
+            color: p.surface,
             surfaceTintColor: Colors.transparent,
             elevation: 8,
-            shadowColor: const Color(0x220F294A),
+            shadowColor: p.shadow,
             offset: const Offset(0, 46),
             constraints: const BoxConstraints(minWidth: 232, maxWidth: 280),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(14),
-              side: const BorderSide(color: kBorderHairline),
+              side: BorderSide(color: p.border),
             ),
             onSelected: (value) {
               switch (value) {
+                case 'theme':
+                  appThemeController.toggleFromBrightness(brightness);
+                  break;
                 case 'password':
                   _showChangePasswordDialog();
                   break;
@@ -4535,6 +4571,23 @@ class _StudentPageState extends State<StudentPage>
             },
             itemBuilder: (_) => [
               PopupMenuItem<String>(
+                value: 'theme',
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                child: _buildMenuOptionRow(
+                  icon: isDark
+                      ? Icons.light_mode_outlined
+                      : Icons.dark_mode_outlined,
+                  title: isDark ? 'Light Mode' : 'Dark Mode',
+                  subtitle: isDark
+                      ? 'Switch to light appearance'
+                      : 'Switch to dark appearance',
+                  iconBg: p.surfaceSubtle,
+                  iconColor: p.heading,
+                  titleColor: p.heading,
+                ),
+              ),
+              PopupMenuItem<String>(
                 value: 'password',
                 padding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
@@ -4542,8 +4595,9 @@ class _StudentPageState extends State<StudentPage>
                   icon: Icons.lock_reset_rounded,
                   title: 'Change Password',
                   subtitle: 'Update account password',
-                  iconBg: const Color(0xFFF1F5F9),
-                  iconColor: kNavyPrimary,
+                  iconBg: p.surfaceSubtle,
+                  iconColor: p.heading,
+                  titleColor: p.heading,
                 ),
               ),
               PopupMenuItem<String>(
@@ -4556,8 +4610,9 @@ class _StudentPageState extends State<StudentPage>
                   subtitle: _faceRegistered
                       ? 'Update your Face ID profile'
                       : 'Set up your Face ID profile',
-                  iconBg: const Color(0xFFEFF4FF),
-                  iconColor: kCobaltAccent,
+                  iconBg: p.infoSoft,
+                  iconColor: p.infoText,
+                  titleColor: p.heading,
                 ),
               ),
               const PopupMenuDivider(height: 8),
@@ -4569,9 +4624,9 @@ class _StudentPageState extends State<StudentPage>
                   icon: Icons.logout_rounded,
                   title: 'Logout',
                   subtitle: 'Sign out of this device',
-                  iconBg: kCrimsonSoft,
-                  iconColor: kCrimsonDanger,
-                  titleColor: kCrimsonDanger,
+                  iconBg: p.crimsonSoft,
+                  iconColor: p.crimsonText,
+                  titleColor: p.crimsonText,
                 ),
               ),
             ],
@@ -4596,18 +4651,18 @@ class _StudentPageState extends State<StudentPage>
                     vertical: 10,
                   ),
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: p.surface,
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: kBorderHairline),
+                    border: Border.all(color: p.border),
                   ),
                   child: Row(
                     children: [
-                      const Text(
+                      Text(
                         'ID: ',
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w500,
-                          color: kMutedSlate,
+                          color: p.muted,
                         ),
                       ),
                       Expanded(
@@ -4615,11 +4670,11 @@ class _StudentPageState extends State<StudentPage>
                           studentIdLabel,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w700,
-                            color: kNavyPrimary,
-                            fontFeatures: [FontFeature.tabularFigures()],
+                            color: p.heading,
+                            fontFeatures: const [FontFeature.tabularFigures()],
                           ),
                         ),
                       ),
@@ -4628,7 +4683,7 @@ class _StudentPageState extends State<StudentPage>
                         width: 7,
                         height: 7,
                         decoration: BoxDecoration(
-                          color: _scanning ? kEmeraldSuccess : kMutedSlate,
+                          color: _scanning ? p.emeraldText : p.muted,
                           shape: BoxShape.circle,
                         ),
                       ),
@@ -4638,7 +4693,7 @@ class _StudentPageState extends State<StudentPage>
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: _scanning ? kEmeraldSuccess : kMutedSlate,
+                          color: _scanning ? p.emeraldText : p.muted,
                         ),
                       ),
                     ],
@@ -4656,7 +4711,7 @@ class _StudentPageState extends State<StudentPage>
                     vertical: 28,
                   ),
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: p.surface,
                     borderRadius: BorderRadius.circular(18),
                     border: Border.all(
                       color: stageBorderColor,
@@ -4671,27 +4726,27 @@ class _StudentPageState extends State<StudentPage>
                           width: 68,
                           height: 68,
                           decoration: BoxDecoration(
-                            color: kEmeraldSoft,
+                            color: p.emeraldSoft,
                             shape: BoxShape.circle,
                             border: Border.all(
-                              color: kEmeraldSuccess,
+                              color: p.emeraldText,
                               width: 1.8,
                             ),
                           ),
-                          child: const Icon(
+                          child: Icon(
                             Icons.check_rounded,
                             size: 34,
-                            color: kEmeraldSuccess,
+                            color: p.emeraldText,
                           ),
                         ),
                         const SizedBox(height: 16),
-                        const Text(
+                        Text(
                           'Attendance Verified',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.w800,
-                            color: kEmeraldSuccess,
+                            color: p.emeraldText,
                           ),
                         ),
                         if (_subject != null && _subject!.isNotEmpty) ...[
@@ -4699,48 +4754,48 @@ class _StudentPageState extends State<StudentPage>
                           Text(
                             _subject!,
                             textAlign: TextAlign.center,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 13.5,
                               fontWeight: FontWeight.w600,
-                              color: kNavyPrimary,
+                              color: p.heading,
                             ),
                           ),
                         ],
                       ] else if (!hasLecture) ...[
                         _IdleBreathingRings(
                           active: _scanning,
-                          ringColor: const Color(0xFFCBD5E1),
+                          ringColor: p.ringMuted,
                           child: Container(
                             width: 52,
                             height: 52,
                             decoration: BoxDecoration(
-                              color: const Color(0xFFF1F5F9),
+                              color: p.surfaceSubtle,
                               borderRadius: BorderRadius.circular(16),
                             ),
-                            child: const Icon(
+                            child: Icon(
                               Icons.bluetooth_rounded,
                               size: 26,
-                              color: Color(0xFF475569),
+                              color: p.body,
                             ),
                           ),
                         ),
                         const SizedBox(height: 16),
-                        const Text(
+                        Text(
                           'No Active Lecture',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.w700,
-                            color: kNavyPrimary,
+                            color: p.heading,
                           ),
                         ),
                         const SizedBox(height: 4),
-                        const Text(
+                        Text(
                           'Scanning silently nearby',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 13,
-                            color: kMutedSlate,
+                            color: p.muted,
                           ),
                         ),
                       ] else if (_lectureDetected && _subject == null) ...[
@@ -4748,7 +4803,7 @@ class _StudentPageState extends State<StudentPage>
                           width: 60,
                           height: 60,
                           decoration: BoxDecoration(
-                            color: kNavyPrimary,
+                            color: p.primaryBtnBg,
                             borderRadius: BorderRadius.circular(18),
                           ),
                           child: const Icon(
@@ -4758,13 +4813,13 @@ class _StudentPageState extends State<StudentPage>
                           ),
                         ),
                         const SizedBox(height: 16),
-                        const Text(
+                        Text(
                           'Loading lecture…',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.w700,
-                            color: kNavyPrimary,
+                            color: p.heading,
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -4774,7 +4829,7 @@ class _StudentPageState extends State<StudentPage>
                           width: 66,
                           height: 66,
                           decoration: BoxDecoration(
-                            color: kCobaltAccent,
+                            color: p.accent,
                             borderRadius: BorderRadius.circular(18),
                           ),
                           child: const Icon(
@@ -4787,10 +4842,10 @@ class _StudentPageState extends State<StudentPage>
                         Text(
                           _subject ?? 'Active Lecture',
                           textAlign: TextAlign.center,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 17,
                             fontWeight: FontWeight.w700,
-                            color: kNavyPrimary,
+                            color: p.heading,
                           ),
                         ),
                         if (_teacherName != null &&
@@ -4799,9 +4854,9 @@ class _StudentPageState extends State<StudentPage>
                           Text(
                             'Teacher: $_teacherName',
                             textAlign: TextAlign.center,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12.5,
-                              color: kMutedSlate,
+                              color: p.muted,
                             ),
                           ),
                         ],
@@ -4815,32 +4870,32 @@ class _StudentPageState extends State<StudentPage>
                               label:
                                   _meetsThreshold ? 'Eligible' : 'Not Eligible',
                               bgColor: _meetsThreshold
-                                  ? kEmeraldSoft
-                                  : kCrimsonSoft,
+                                  ? p.emeraldSoft
+                                  : p.crimsonSoft,
                               fgColor: _meetsThreshold
-                                  ? kEmeraldSuccess
-                                  : kCrimsonDanger,
+                                  ? p.emeraldText
+                                  : p.crimsonText,
                               borderColor: _meetsThreshold
-                                  ? kEmeraldBorder
-                                  : kCrimsonBorder,
+                                  ? p.emeraldBorder
+                                  : p.crimsonBorder,
                             ),
-                            const _StatusBadgePill(
+                            _StatusBadgePill(
                               label: 'Finalization Open',
-                              bgColor: Color(0xFFEFF4FF),
-                              fgColor: kCobaltAccent,
-                              borderColor: Color(0xFFBFDBFE),
+                              bgColor: p.infoSoft,
+                              fgColor: p.infoText,
+                              borderColor: p.infoBorder,
                             ),
                           ],
                         ),
                       ] else ...[
                         _IdleBreathingRings(
                           active: true,
-                          ringColor: const Color(0xFFBFDBFE),
+                          ringColor: p.ringInfo,
                           child: Container(
                             width: 58,
                             height: 58,
                             decoration: BoxDecoration(
-                              color: kNavyPrimary,
+                              color: p.primaryBtnBg,
                               borderRadius: BorderRadius.circular(18),
                             ),
                             child: const Icon(
@@ -4854,10 +4909,10 @@ class _StudentPageState extends State<StudentPage>
                         Text(
                           _subject ?? 'Active Lecture',
                           textAlign: TextAlign.center,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 17,
                             fontWeight: FontWeight.w700,
-                            color: kNavyPrimary,
+                            color: p.heading,
                           ),
                         ),
                         if (_teacherName != null &&
@@ -4866,9 +4921,9 @@ class _StudentPageState extends State<StudentPage>
                           Text(
                             'Teacher: $_teacherName',
                             textAlign: TextAlign.center,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12.5,
-                              color: kMutedSlate,
+                              color: p.muted,
                             ),
                           ),
                         ],
@@ -4882,20 +4937,20 @@ class _StudentPageState extends State<StudentPage>
                               label:
                                   _meetsThreshold ? 'Eligible' : 'Not Eligible',
                               bgColor: _meetsThreshold
-                                  ? kEmeraldSoft
-                                  : kCrimsonSoft,
+                                  ? p.emeraldSoft
+                                  : p.crimsonSoft,
                               fgColor: _meetsThreshold
-                                  ? kEmeraldSuccess
-                                  : kCrimsonDanger,
+                                  ? p.emeraldText
+                                  : p.crimsonText,
                               borderColor: _meetsThreshold
-                                  ? kEmeraldBorder
-                                  : kCrimsonBorder,
+                                  ? p.emeraldBorder
+                                  : p.crimsonBorder,
                             ),
-                            const _StatusBadgePill(
+                            _StatusBadgePill(
                               label: 'Waiting',
-                              bgColor: Color(0xFFF1F5F9),
-                              fgColor: Color(0xFF475569),
-                              borderColor: kBorderHairline,
+                              bgColor: p.surfaceSubtle,
+                              fgColor: p.body,
+                              borderColor: p.border,
                             ),
                           ],
                         ),
@@ -4915,19 +4970,19 @@ class _StudentPageState extends State<StudentPage>
                           vertical: 12,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.white,
+                          color: p.surface,
                           borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: kBorderHairline),
+                          border: Border.all(color: p.border),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text(
+                            Text(
                               'Proximity',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w500,
-                                color: kMutedSlate,
+                                color: p.muted,
                               ),
                             ),
                             const SizedBox(height: 4),
@@ -4953,19 +5008,19 @@ class _StudentPageState extends State<StudentPage>
                           vertical: 12,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.white,
+                          color: p.surface,
                           borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: kBorderHairline),
+                          border: Border.all(color: p.border),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text(
+                            Text(
                               'Status',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w500,
-                                color: kMutedSlate,
+                                color: p.muted,
                               ),
                             ),
                             const SizedBox(height: 4),
@@ -4995,16 +5050,16 @@ class _StudentPageState extends State<StudentPage>
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      color: kAmberSoft,
+                      color: p.amberSoft,
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: kAmberBorder),
+                      border: Border.all(color: p.amberBorder),
                     ),
                     child: Row(
                       children: [
-                        const Icon(
+                        Icon(
                           Icons.warning_amber_rounded,
                           size: 18,
-                          color: kAmberWarning,
+                          color: p.amberText,
                         ),
                         const SizedBox(width: 8),
                         Expanded(
@@ -5012,10 +5067,10 @@ class _StudentPageState extends State<StudentPage>
                             !_blePermissionsGranted
                                 ? 'Nearby devices permission denied — grant permission to scan.'
                                 : _scanError!,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w600,
-                              color: kAmberWarning,
+                              color: p.amberText,
                             ),
                           ),
                         ),
@@ -5028,9 +5083,9 @@ class _StudentPageState extends State<StudentPage>
                 // Collapsible Device Background & Face ID Setup Accordion
                 Container(
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: p.surface,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: kBorderHairline),
+                    border: Border.all(color: p.border),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5051,8 +5106,8 @@ class _StudentPageState extends State<StudentPage>
                                 height: 8,
                                 decoration: BoxDecoration(
                                   color: _faceRegistered
-                                      ? kEmeraldSuccess
-                                      : kAmberWarning,
+                                      ? p.emeraldText
+                                      : p.amberText,
                                   shape: BoxShape.circle,
                                 ),
                               ),
@@ -5062,10 +5117,10 @@ class _StudentPageState extends State<StudentPage>
                                   _faceRegistered
                                       ? 'Device Background Setup'
                                       : 'Face ID & Background Setup',
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 13,
                                     fontWeight: FontWeight.w600,
-                                    color: kNavyPrimary,
+                                    color: p.heading,
                                   ),
                                 ),
                               ),
@@ -5075,18 +5130,18 @@ class _StudentPageState extends State<StudentPage>
                                   fontSize: 12,
                                   fontWeight: FontWeight.w600,
                                   color: _faceRegistered
-                                      ? kMutedSlate
-                                      : kAmberWarning,
+                                      ? p.muted
+                                      : p.amberText,
                                 ),
                               ),
                               const SizedBox(width: 4),
                               AnimatedRotation(
                                 turns: _setupExpanded ? 0.5 : 0.0,
                                 duration: const Duration(milliseconds: 200),
-                                child: const Icon(
+                                child: Icon(
                                   Icons.keyboard_arrow_down_rounded,
                                   size: 18,
-                                  color: kMutedSlate,
+                                  color: p.muted,
                                 ),
                               ),
                             ],
@@ -5108,9 +5163,9 @@ class _StudentPageState extends State<StudentPage>
                                   crossAxisAlignment:
                                       CrossAxisAlignment.stretch,
                                   children: [
-                                    const Divider(
+                                    Divider(
                                       height: 1,
-                                      color: kBorderHairline,
+                                      color: p.border,
                                     ),
                                     if (!_faceRegistered) ...[
                                       const SizedBox(height: 10),
@@ -5141,11 +5196,11 @@ class _StudentPageState extends State<StudentPage>
                                       ),
                                     ] else if (_faceRegistered) ...[
                                       const SizedBox(height: 10),
-                                      const Text(
+                                      Text(
                                         'No additional background settings required on this platform.',
                                         style: TextStyle(
                                           fontSize: 12,
-                                          color: kMutedSlate,
+                                          color: p.muted,
                                         ),
                                       ),
                                     ],
@@ -5165,9 +5220,9 @@ class _StudentPageState extends State<StudentPage>
       bottomNavigationBar: _biometricDone
           ? null
           : Container(
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                border: Border(top: BorderSide(color: kBorderHairline)),
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: Border(top: BorderSide(color: p.border)),
               ),
               child: SafeArea(
                 top: false,
@@ -5184,10 +5239,10 @@ class _StudentPageState extends State<StudentPage>
                           }
                         : null,
                     style: FilledButton.styleFrom(
-                      backgroundColor: kNavyPrimary,
-                      foregroundColor: Colors.white,
-                      disabledBackgroundColor: const Color(0xFFE2E8F0),
-                      disabledForegroundColor: const Color(0xFF94A3B8),
+                      backgroundColor: p.primaryBtnBg,
+                      foregroundColor: p.primaryBtnFg,
+                      disabledBackgroundColor: p.disabledBg,
+                      disabledForegroundColor: p.disabledFg,
                       padding: const EdgeInsets.symmetric(vertical: 14),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
@@ -5211,8 +5266,9 @@ class _StudentPageState extends State<StudentPage>
     required String subtitle,
     required Color iconBg,
     required Color iconColor,
-    Color titleColor = kNavyPrimary,
+    required Color titleColor,
   }) {
+    final p = context.palette;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -5242,9 +5298,9 @@ class _StudentPageState extends State<StudentPage>
               const SizedBox(height: 1),
               Text(
                 subtitle,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 11,
-                  color: kMutedSlate,
+                  color: p.muted,
                 ),
               ),
             ],
@@ -5259,23 +5315,24 @@ class _StudentPageState extends State<StudentPage>
     required String buttonText,
     required VoidCallback onPressed,
   }) {
+    final p = context.palette;
     return Row(
       children: [
         Expanded(
           child: Text(
             label,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w500,
-              color: Color(0xFF475569),
+              color: p.body,
             ),
           ),
         ),
         OutlinedButton(
           onPressed: onPressed,
           style: OutlinedButton.styleFrom(
-            foregroundColor: kNavyPrimary,
-            side: const BorderSide(color: kBorderHairline),
+            foregroundColor: p.heading,
+            side: BorderSide(color: p.border),
             visualDensity: VisualDensity.compact,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             shape: RoundedRectangleBorder(
@@ -5483,12 +5540,13 @@ class _ShimmerBarState extends State<_ShimmerBar>
 
   @override
   Widget build(BuildContext context) {
+    final p = context.palette;
     return Container(
       width: widget.width,
       height: 6,
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        color: const Color(0xFFE2E8F0),
+        color: p.border,
         borderRadius: BorderRadius.circular(999),
       ),
       child: AnimatedBuilder(
@@ -5502,7 +5560,7 @@ class _ShimmerBarState extends State<_ShimmerBar>
               child: Container(
                 height: 6,
                 decoration: BoxDecoration(
-                  color: kCobaltAccent,
+                  color: p.accent,
                   borderRadius: BorderRadius.circular(999),
                 ),
               ),

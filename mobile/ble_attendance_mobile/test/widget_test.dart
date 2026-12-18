@@ -6,19 +6,34 @@
 // tree, read text, and verify that the values of widget properties are correct.
 
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:ble_attendance_mobile/app_notice.dart';
 import 'package:ble_attendance_mobile/main.dart';
 
 void main() {
-  testWidgets('App loads login screen', (WidgetTester tester) async {
-    await tester.pumpWidget(const BleAttendanceApp());
-    expect(find.text('BLE Attendance'), findsOneWidget);
-    expect(find.text('Sign in to continue'), findsOneWidget);
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() async {
+    FlutterSecureStorage.setMockInitialValues({});
+    await appThemeController.setMode(ThemeMode.light);
   });
 
-  testWidgets('Login screen opens server modal and register full name field',
+  testWidgets('App loads unified login screen without role toggle',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(const BleAttendanceApp());
+    await tester.pumpAndSettle();
+
+    expect(find.text('BLE Attendance'), findsOneWidget);
+    expect(find.text('Sign in with your ID and password'), findsOneWidget);
+    expect(find.text('User ID (e.g. 25CE001 or T001)'), findsOneWidget);
+    expect(find.text('Password'), findsOneWidget);
+    expect(find.text('Teacher'), findsNothing);
+    expect(find.text('Student'), findsNothing);
+  });
+
+  testWidgets('Login screen opens server modal, register toggle, and dark mode',
       (WidgetTester tester) async {
     await tester.pumpWidget(const BleAttendanceApp());
     await tester.pumpAndSettle();
@@ -34,12 +49,38 @@ void main() {
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
 
+    // Toggle dark mode from login screen
+    expect(find.byIcon(Icons.dark_mode_outlined), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.dark_mode_outlined));
+    await tester.pumpAndSettle();
+    expect(appThemeController.value, ThemeMode.dark);
+    expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
+
+    // Role selector appears only in Registration mode
     await tester.tap(find.text('New user? Register'));
     await tester.pumpAndSettle();
 
+    expect(find.text('Student'), findsOneWidget);
+    expect(find.text('Teacher'), findsOneWidget);
     expect(find.text('Full name'), findsOneWidget);
     expect(find.text('Register & Sign In'), findsOneWidget);
-    expect(find.byType(TextField), findsWidgets);
+
+    await tester.tap(find.text('Teacher'));
+    await tester.pumpAndSettle();
+    expect(find.text('Teacher ID (e.g. T001)'), findsOneWidget);
+  });
+
+  test('resolveRoleFromLoginResponse maps backend role accurately', () {
+    expect(
+      resolveRoleFromLoginResponse({'role': 'teacher'}),
+      AppRole.teacher,
+    );
+    expect(
+      resolveRoleFromLoginResponse({'role': 'Student'}),
+      AppRole.student,
+    );
+    expect(resolveRoleFromLoginResponse({'role': 'admin'}), isNull);
+    expect(resolveRoleFromLoginResponse({}), isNull);
   });
 
   testWidgets('Option 9 showAppNotice renders above dock and dismisses on tap',

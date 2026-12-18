@@ -69,12 +69,14 @@ void main() {
           tester.view.padding = padding;
           addTearDown(tester.view.reset);
           FlutterSecureStorage.setMockInitialValues({});
+          await appThemeController.setMode(ThemeMode.light);
 
           await tester.pumpWidget(const BleAttendanceApp());
           await tester.pumpAndSettle();
 
           expect(find.text('BLE Attendance'), findsOneWidget);
-          expect(find.text('Student ID (e.g. 25CE001)'), findsOneWidget);
+          expect(find.text('User ID (e.g. 25CE001 or T001)'), findsOneWidget);
+          expect(find.text('Teacher'), findsNothing);
           expect(
             tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
             isNotNull,
@@ -90,17 +92,17 @@ void main() {
           await tester.tapAt(const Offset(10, 10));
           await tester.pumpAndSettle();
 
-          final teacherToggle = find.text('Teacher');
-          await tester.ensureVisible(teacherToggle);
-          await tester.tap(teacherToggle);
-          await tester.pumpAndSettle();
-          expect(find.text('Teacher ID (e.g. T001)'), findsOneWidget);
-
           final registerToggle = find.text('New user? Register');
           await tester.ensureVisible(registerToggle);
           await tester.tap(registerToggle);
           await tester.pumpAndSettle();
           expect(find.text('Full name'), findsOneWidget);
+
+          final teacherToggle = find.text('Teacher');
+          await tester.ensureVisible(teacherToggle);
+          await tester.tap(teacherToggle);
+          await tester.pumpAndSettle();
+          expect(find.text('Teacher ID (e.g. T001)'), findsOneWidget);
 
           final submit = find.text('Register & Sign In');
           await tester.ensureVisible(submit);
