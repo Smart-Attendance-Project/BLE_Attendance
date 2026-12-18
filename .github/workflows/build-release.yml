@@ -48,34 +48,77 @@ jobs:
             ${{ runner.os }}-gradle-
 
       # ── Keystore (release signing) ─────────────────────────────────────────
-      # Store your keystore as a base64 secret:
-      #   base64 -w 0 your-key.jks > /tmp/b64 && cat /tmp/b64
-      # Then add to repo secrets:
-      #   KEYSTORE_BASE64   – the base64 string
-      #   KEY_ALIAS         – key alias inside the keystore
-      #   KEY_PASSWORD      – key password
-      #   STORE_PASSWORD    – keystore password
-      - name: Decode keystore
+      # When KEYSTORE_BASE64 + credentials are set in GitHub Secrets, sign
+      # with that release keystore. Otherwise fall back to a cached
+      # debug.keystore so consecutive CI runs on a fork keep the SAME signing
+      # certificate and allow in-place APK updates without uninstalling.
+      - name: Check signing configuration
+        id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > $RUNNER_TEMP/release.jks
-
-      # ── Write key.properties ──────────────────────────────────────
-      - name: Write key.properties
-        env:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
         run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ] && [ -n "$STORE_PASSWORD" ]; then
+            echo "has_release_key=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_release_key=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Cache fallback debug keystore
+        if: steps.signing.outputs.has_release_key == 'false'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: ${{ runner.os }}-debug-keystore-${{ github.repository }}-v1
+
+      - name: Ensure persistent fallback debug keystore
+        if: steps.signing.outputs.has_release_key == 'false'
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ~/.android/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Decode release keystore & write key.properties
+        if: steps.signing.outputs.has_release_key == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > $RUNNER_TEMP/release.jks
           cat > mobile/ble_attendance_mobile/android/key.properties << EOF
           storeFile=$RUNNER_TEMP/release.jks
           storePassword=$STORE_PASSWORD
           keyAlias=$KEY_ALIAS
           keyPassword=$KEY_PASSWORD
           EOF
-
           sed -i 's/^[[:space:]]*//' mobile/ble_attendance_mobile/android/key.properties
+
+      # ── Compute monotonically increasing versionCode ──────────────
+      - name: Extract version
+        id: version
+        working-directory: mobile/ble_attendance_mobile
+        run: |
+          RAW_VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          BASE_NAME=$(echo "$RAW_VERSION" | cut -d'+' -f1)
+          BASE_CODE=$(echo "$RAW_VERSION" | cut -d'+' -f2)
+          BUILD_NUMBER=$(( ${BASE_CODE:-1} + ${GITHUB_RUN_NUMBER:-0} ))
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+
+          echo "version_name=${BASE_NAME}" >> $GITHUB_OUTPUT
+          echo "version_code=${BUILD_NUMBER}" >> $GITHUB_OUTPUT
+          echo "tag=v${BASE_NAME}-${BUILD_NUMBER}-${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "name=BLE Attendance ${BASE_NAME}+${BUILD_NUMBER} (${SHORT_SHA})" >> $GITHUB_OUTPUT
 
       # ── Install Flutter dependencies ──────────────────────────────
       - name: Install Flutter packages
@@ -88,25 +131,16 @@ jobs:
         run: |
           for attempt in 1 2; do
             flutter build apk --release --split-per-abi \
-              --target-platform android-arm64,android-arm && break
+              --target-platform android-arm64,android-arm \
+              --build-name="${{ steps.version.outputs.version_name }}" \
+              --build-number="${{ steps.version.outputs.version_code }}" \
+              --dart-define="GITHUB_RELEASES_REPO=${{ github.repository }}" && break
             if [ "$attempt" -eq 2 ]; then
               exit 1
             fi
             echo "APK build failed (attempt $attempt); retrying after 10s..."
             sleep 10
           done
-
-      # ── Extract version ───────────────────────────────────────────
-      - name: Extract version
-        id: version
-        working-directory: mobile/ble_attendance_mobile
-        run: |
-          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}')
-          BUILD=$(echo "$VERSION" | tr '+' '-')
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-
-          echo "tag=v${BUILD}-${SHORT_SHA}" >> $GITHUB_OUTPUT
-          echo "name=BLE Attendance ${BUILD} (${SHORT_SHA})" >> $GITHUB_OUTPUT
 
       # ── Rename APKs ───────────────────────────────────────────────
       - name: Rename APKs

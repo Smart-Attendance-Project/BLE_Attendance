@@ -16,6 +16,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import 'app_notice.dart';
 import 'app_theme.dart';
+import 'app_updater.dart';
 import 'attendance_ble_transport.dart';
 import 'face_registration_page.dart';
 import 'face_verification_dialog.dart';
@@ -158,6 +159,11 @@ class _LoginPageState extends State<LoginPage> {
     }
     if (!mounted) return;
     setState(() => _ready = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(checkForAppUpdateOnStartup(context));
+      }
+    });
   }
 
   @override
@@ -360,6 +366,20 @@ class _LoginPageState extends State<LoginPage> {
                     ),
                   ],
                 ),
+                if (!kIsWeb && Platform.isAndroid) ...[
+                  const SizedBox(height: 10),
+                  TextButton.icon(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      unawaited(showAppUpdateDialog(context));
+                    },
+                    icon: const Icon(Icons.system_update_outlined, size: 18),
+                    label: const Text('Check for App Updates'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: sheetPalette.accent,
+                    ),
+                  ),
+                ],
               ],
             ),
           );
@@ -850,6 +870,11 @@ class _TeacherPageState extends State<TeacherPage>
     _sessionActiveTimer = Timer.periodic(const Duration(seconds: 6), (_) {
       if (_sessionId != null) {
         _fetchStudentNames(_sessionId!);
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(checkForAppUpdateOnStartup(context));
       }
     });
   }
@@ -2508,6 +2533,12 @@ class _TeacherPageState extends State<TeacherPage>
           ),
           if (!isActiveSession)
             IconButton(
+              onPressed: () => unawaited(showAppUpdateDialog(context)),
+              icon: const Icon(Icons.system_update_outlined),
+              tooltip: 'Check for Updates',
+            ),
+          if (!isActiveSession)
+            IconButton(
               onPressed: _refreshDashboard,
               icon: const Icon(Icons.refresh_rounded),
               tooltip: 'Refresh',
@@ -3735,6 +3766,12 @@ class _StudentPageState extends State<StudentPage>
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _promptFaceSetupIfNeeded(),
       );
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(checkForAppUpdateOnStartup(context));
+        }
+      });
     }
   }
 
@@ -4568,6 +4605,9 @@ class _StudentPageState extends State<StudentPage>
                 case 'reregister':
                   _reRegisterFace();
                   break;
+                case 'update':
+                  unawaited(showAppUpdateDialog(context));
+                  break;
                 case 'logout':
                   _logout();
                   break;
@@ -4616,6 +4656,19 @@ class _StudentPageState extends State<StudentPage>
                       : 'Set up your Face ID profile',
                   iconBg: p.infoSoft,
                   iconColor: p.infoText,
+                  titleColor: p.heading,
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'update',
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                child: _buildMenuOptionRow(
+                  icon: Icons.system_update_outlined,
+                  title: 'Check for Updates',
+                  subtitle: 'Download & install latest APK',
+                  iconBg: p.surfaceSubtle,
+                  iconColor: p.heading,
                   titleColor: p.heading,
                 ),
               ),
