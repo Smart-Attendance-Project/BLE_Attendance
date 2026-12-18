@@ -30,9 +30,11 @@ export default function App() {
     return <Login />;
   }
 
+  const currentUser = user;
+
   function render() {
     if (page === "password") return <ChangePassword />;
-    if (user.role === "teacher") {
+    if (currentUser.role === "teacher") {
       switch (page) {
         case "sessions":
           return <Sessions />;
@@ -44,7 +46,7 @@ export default function App() {
           return <TeacherDashboard onGoSessions={() => setPage("sessions")} />;
       }
     }
-    if (user.role === "admin") {
+    if (currentUser.role === "admin") {
       switch (page) {
         case "teachers":
           return <Teachers />;
@@ -67,12 +69,12 @@ export default function App() {
 
   return (
     <Shell
-      role={user.role}
+      role={currentUser.role}
       current={page}
       onNavigate={setPage}
       onLogout={logout}
-      userName={user.full_name}
-      isSuperAdmin={user.is_super_admin}
+      userName={currentUser.full_name}
+      isSuperAdmin={currentUser.is_super_admin}
     >
       <div key={page} className="animate-page-in">
         {render()}

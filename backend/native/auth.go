@@ -137,7 +137,7 @@ func (s *server) authenticated(r *request) object {
 		panic(credentialsError)
 	}
 	user := r.one("SELECT "+userFields+", COALESCE(token_version, 0) AS token_version FROM users WHERE id = $1", claims.Subject)
-	if user == nil || integer(user["token_version"]) != int64(claims.Ver) {
+	if user == nil || intValue(user["token_version"]) != int64(claims.Ver) {
 		panic(credentialsError)
 	}
 	delete(user, "token_version")
@@ -175,7 +175,7 @@ func (s *server) login(r *request) any {
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	return object{
-		"access_token": s.issueToken(textValue(user["id"]), int(integer(user["token_version"]))), "token_type": "bearer",
+		"access_token": s.issueToken(textValue(user["id"]), int(intValue(user["token_version"]))), "token_type": "bearer",
 		"role": user["role"], "full_name": user["full_name"], "user_id": user["id"],
 		"division_ids": ids, "enrollments": enrollments,
 	}

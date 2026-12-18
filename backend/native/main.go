@@ -138,6 +138,21 @@ func flag(value any) bool {
 	return result
 }
 
+func intValue(value any) int64 {
+	switch v := value.(type) {
+	case int:
+		return int64(v)
+	case int32:
+		return int64(v)
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
 func message(msg string) object {
 	return object{"message": msg}
 }

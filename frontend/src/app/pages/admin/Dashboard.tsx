@@ -16,7 +16,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (k: NavKey) => void
   const { data: teachers = [] } = useQuery({ queryKey: ["teachers"], queryFn: adminListTeachers });
   const { data: semesters = [] } = useQuery({ queryKey: ["semesters"], queryFn: listSemesters });
   const { data: branches = [] } = useQuery({ queryKey: ["branches"], queryFn: listBranches });
-  const { data: divisions = [] } = useQuery({ queryKey: ["divisions"], queryFn: listDivisions });
+  const { data: divisions = [] } = useQuery({ queryKey: ["divisions"], queryFn: () => listDivisions() });
   const activeSem = (semesters as any[]).find((s) => s.is_active);
 
   return (

@@ -44,10 +44,10 @@ export function Schedule() {
 
   const { data: semesters = [] } = useQuery({ queryKey: ["semesters"], queryFn: listSemesters });
   const { data: branches = [] } = useQuery({ queryKey: ["branches"], queryFn: listBranches });
-  const { data: divisions = [] } = useQuery({ queryKey: ["divisions"], queryFn: listDivisions });
+  const { data: divisions = [] } = useQuery({ queryKey: ["divisions"], queryFn: () => listDivisions() });
   const { data: subjects = [] } = useQuery({ queryKey: ["subjects"], queryFn: listSubjects });
   const { data: teachers = [] } = useQuery({ queryKey: ["teachers"], queryFn: adminListTeachers });
-  const { data: assignments = [] } = useQuery({ queryKey: ["assignments"], queryFn: listAssignments });
+  const { data: assignments = [] } = useQuery({ queryKey: ["assignments"], queryFn: () => listAssignments() });
 
   const activeSem = (semesters as any[]).find((s) => s.is_active);
   const { data: slots = [] } = useQuery({
