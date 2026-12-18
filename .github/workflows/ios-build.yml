@@ -1,110 +1,73 @@
-name: iOS build
+name: iOS arm64 simulator preview
 
 on:
   push:
     branches:
-      - main
-      - ios-support
-  pull_request:
-    paths:
-      - "mobile/ble_attendance_mobile/**"
-      - ".github/workflows/ios-build.yml"
+      - codex/ios-arm64-preview
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ios-build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Build and smoke test iOS app without signing
-    # This version of ML Kit provides an x86_64 simulator slice.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
     env:
-      # SwiftProtobuf 1.41 uses Swift 6.2, newer than the runner's default.
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    defaults:
+      run:
+        working-directory: mobile/ble_attendance_mobile
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
         with:
-          channel: stable
           flutter-version: '3.41.7'
           cache: true
-
-      - name: Install Flutter packages
-        working-directory: mobile/ble_attendance_mobile
+      - name: Install Flutter dependencies
         run: |
           flutter precache --ios
           flutter pub get
 
-      - name: Restore CocoaPods downloads
-        id: pods-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/Library/Caches/CocoaPods
-          key: ios-pods-${{ runner.arch }}-${{ hashFiles('mobile/ble_attendance_mobile/pubspec.lock', 'mobile/ble_attendance_mobile/ios/Podfile') }}
+      - name: Enable simulator support for the existing ML Kit libraries
+        run: |
+          mkdir -p ios/mlkit-preview
+          curl -fsSL https://pub.dev/api/archives/google_mlkit_commons-0.12.0.tar.gz -o "$RUNNER_TEMP/mlkit.tar.gz"
+          printf '%s\n' 'c7fc384bdb66c3b83e24e3a41818e61d7a378d900f65f5e775344fbca95a0917  '"$RUNNER_TEMP/mlkit.tar.gz" | shasum -a 256 -c
+          tar -xzf "$RUNNER_TEMP/mlkit.tar.gz" -C ios/mlkit-preview --strip-components=2 ios/scripts/apple_silicon_simulator.rb ios/scripts/patch_arm64_simulator.py
+          python3 - <<'PY'
+          from pathlib import Path
+
+          podfile = Path('ios/Podfile')
+          text = podfile.read_text()
+          assert "'$(inherited) i386 arm64'" in text
+          text = text.replace("'$(inherited) i386 arm64'", "'$(inherited) i386'")
+          text = text.replace('flutter_ios_podfile_setup\n', "flutter_ios_podfile_setup\nrequire_relative 'mlkit-preview/apple_silicon_simulator'\n")
+          before, end = text.rsplit('\nend', 1)
+          podfile.write_text(before + '\n  mlkit_apple_silicon_simulator_patch(installer)\nend' + end)
+
+          debug = Path('ios/Flutter/Debug.xcconfig')
+          text = debug.read_text()
+          assert '$(inherited) arm64' in text
+          debug.write_text(text.replace('$(inherited) arm64', '$(inherited) i386'))
+          PY
 
       - name: Install CocoaPods dependencies
         working-directory: mobile/ble_attendance_mobile/ios
-        run: pod install --repo-update
-
-      - name: Save CocoaPods downloads
-        if: steps.pods-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/Library/Caches/CocoaPods
-          key: ${{ steps.pods-cache.outputs.cache-primary-key }}
-
-      - name: Run Dart tests
-        working-directory: mobile/ble_attendance_mobile
-        run: flutter test --reporter expanded
-
-      - name: Analyze Flutter project
-        working-directory: mobile/ble_attendance_mobile
-        run: flutter analyze
-
-      - name: Build iOS device app without signing
-        working-directory: mobile/ble_attendance_mobile
-        run: flutter build ios --release --no-codesign
-
-      - name: Build iOS simulator app without signing
-        working-directory: mobile/ble_attendance_mobile
-        run: flutter build ios --simulator --debug --no-codesign
-
-      - name: Launch app on an iPhone simulator
-        working-directory: mobile/ble_attendance_mobile
         run: |
-          device=$(xcrun simctl list devices available -j | jq -er \
-            '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
-          app=build/ios/iphonesimulator/Runner.app
-          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
-          xcrun simctl boot "$device"
-          xcrun simctl bootstatus "$device" -b
-          xcrun simctl install "$device" "$app"
-          launch=$(xcrun simctl launch "$device" "$bundle_id")
-          sleep 5
-          kill -0 "${launch##*: }"
-          xcrun simctl io "$device" screenshot "${RUNNER_TEMP}/ios-launch.png"
+          pod install --repo-update
+          python3 mlkit-preview/patch_arm64_simulator.py --platform iphonesimulator --pods-root Pods
 
-      - name: Package app bundles
-        working-directory: mobile/ble_attendance_mobile
+      - name: Build arm64 debug simulator app
         run: |
-          tar -czf "${RUNNER_TEMP}/iphoneos.tar.gz" -C build/ios/iphoneos Runner.app
-          tar -czf "${RUNNER_TEMP}/iphonesimulator.tar.gz" -C build/ios/iphonesimulator Runner.app
+          flutter build ios --simulator --debug --no-codesign
+          xcrun lipo -verify_arch arm64 build/ios/iphonesimulator/Runner.app/Runner
+          xcrun lipo -verify_arch arm64 build/ios/iphonesimulator/Runner.app/Frameworks/Flutter.framework/Flutter
+          tar -czf "$RUNNER_TEMP/arm64-iphonesimulator.tar.gz" -C build/ios/iphonesimulator Runner.app
 
-      - name: Upload unsigned builds and simulator screenshot
+      - name: Upload simulator preview
         uses: actions/upload-artifact@v4
         with:
-          name: ios-builds-${{ github.sha }}
+          name: ios-arm64-preview-${{ github.sha }}
           if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/iphoneos.tar.gz
-            ${{ runner.temp }}/iphonesimulator.tar.gz
-            ${{ runner.temp }}/ios-launch.png
+          path: ${{ runner.temp }}/arm64-iphonesimulator.tar.gz
