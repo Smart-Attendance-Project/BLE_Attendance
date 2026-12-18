@@ -126,6 +126,18 @@ jobs:
         run: flutter pub get
 
       # ── Build release APKs ────────────────────────────────────────
+      - name: Configure Gradle memory limits for CI
+        run: |
+          mkdir -p ~/.gradle
+          cat >> ~/.gradle/gradle.properties << 'EOF'
+          org.gradle.daemon=false
+          org.gradle.parallel=false
+          org.gradle.workers.max=2
+          org.gradle.jvmargs=-Xmx3G -XX:MaxMetaspaceSize=768m -XX:ReservedCodeCacheSize=256m -XX:+UseG1GC -Dfile.encoding=UTF-8
+          kotlin.daemon.jvm.options=-Xmx1G
+          EOF
+          sed -i 's/^[[:space:]]*//' ~/.gradle/gradle.properties
+
       - name: Build release APKs (split per ABI)
         working-directory: mobile/ble_attendance_mobile
         run: |
@@ -137,7 +149,8 @@ jobs:
             if [ "$attempt" -eq 2 ]; then
               exit 1
             fi
-            echo "APK build failed (attempt $attempt); retrying after 10s..."
+            echo "APK build failed (attempt $attempt); stopping daemons and retrying after 10s..."
+            (cd android && ./gradlew --stop) || true
             sleep 10
           done
 
