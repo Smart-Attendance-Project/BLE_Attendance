@@ -86,6 +86,9 @@ jobs:
         working-directory: mobile/ble_attendance_mobile
         run: flutter test --reporter expanded
 
+      - name: Run iOS emulator tooling tests
+        run: python3 -m unittest discover -s tools/ios-emulator/tests -v
+
   security-dependencies:
     name: Dependency security audit
     runs-on: ubuntu-latest

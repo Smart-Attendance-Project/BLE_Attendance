@@ -32,12 +32,12 @@ brew install cocoapods
 
 ## Step 1 — Get the code on macOS
 
-Either clone the repo directly on macOS or copy the project over. Make sure you're on the `ios-support` branch:
+Either clone the repo directly on macOS or copy the project over (`main` includes full iOS and GATT BLE support):
 
 ```bash
 git clone <your-repo-url>
 cd BLE_Attendance
-git checkout ios-support
+git checkout main
 ```
 
 ---
@@ -208,7 +208,7 @@ Both must be granted for the app to function fully. If the user denies and wants
 
 On iOS, CoreBluetooth's `CBPeripheralManager` cannot advertise arbitrary service data or manufacturer data payloads like Android does. Instead, `BlePeripheralChannel.swift` advertises an app-specific 128-bit GATT service UUID (`AttendanceBeaconRole.teacher` / `AttendanceBeaconRole.student` in `lib/attendance_ble_transport.dart`) and serves the encoded UTF-8 attendance beacon bytes through a readable GATT characteristic (`1ecb90aa-5db8-45e8-b5fe-45e7819cdc42`). Both Android and iOS scanners discover both legacy SIG manufacturer beacons and iOS GATT beacons, reading the characteristic and adapting it into the shared beacon decoders so `3|`, `T2|`, `|F`, `|E`, and student `|V` flows work across Android and iOS.
 
-The iPhone simulator can check app startup, navigation, UI consistency across iPhone sizes, and local storage/file paths. Over-the-air BLE advertising, GATT scanning, Face ID/camera capture, and background Bluetooth modes require physical iOS and Android devices because Apple's simulator runtime does not expose BLE or camera hardware. [Apple Simulator hardware differences](https://help.apple.com/simulator/mac/current/en.lproj/devb0244142d.html)
+The iPhone simulator can check app startup, navigation, UI consistency across iPhone sizes, and local storage/file paths. When running on Linux with `x86Sim` and [`tools/ios-emulator`](../../../tools/ios-emulator/README.md), both bidirectional CoreBluetooth GATT <-> BlueZ bridging (`ble_bridge.py` + `sim_ble_reader.sim`) and V4L2/image camera capture with `CameraSafetyGuard.m` have been verified end-to-end (emulator-level iOS support complete; physical App Store / TestFlight distribution awaits Apple Developer account provisioning). See [Apple Simulator hardware differences](https://help.apple.com/simulator/mac/current/en.lproj/devb0244142d.html) for Apple-hosted runtime limits.
 
 ---
 

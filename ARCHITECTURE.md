@@ -30,11 +30,11 @@
 - ratio = valid detections / elapsed windows
 - present if ratio >= 0.6
 
-## iOS feasibility guardrails
+## iOS support status & feasibility guardrails
 
-- Student app should be foreground/background active and not force-killed
-- BLE behavior when force-killed is not guaranteed by iOS
-- Early iOS spike should validate scan reliability on one physical device
+- **Emulator-level iOS support complete**: `main` builds unsigned `iphoneos` / `iphonesimulator` bundles in CI (`.github/workflows/ios-build.yml`) and passes UI, GATT BLE (`BlePeripheralChannel.swift` + BlueZ `x86Sim` bridge in `tools/ios-emulator/`), and camera/liveness capture (`CameraSafetyGuard.m`) verification on the Linux `x86Sim` simulator.
+- Physical iPhone signing/TestFlight distribution awaits Apple Developer account provisioning.
+- Student app should stay foregrounded or background-active (not force-killed), since iOS does not guarantee CoreBluetooth callbacks after a force-kill.
 
 ## Hosting options for testing
 

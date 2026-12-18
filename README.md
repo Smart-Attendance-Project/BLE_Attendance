@@ -11,11 +11,19 @@ Classroom attendance system using BLE proximity + biometrics, with a web fronten
 ## Repository layout
 
 ```
-backend/          FastAPI app, models, seed scripts, docker-compose
-mobile/           Flutter app
-frontend/         React web app (teacher + admin panel)
-ARCHITECTURE.md   Architecture notes
+backend/            FastAPI & Go services, models, seed scripts, docker-compose
+mobile/             Flutter app (Android + iOS; v4.1.0+13)
+frontend/           React web app (teacher + admin panel)
+tools/ios-emulator/ Linux x86Sim iOS emulator BLE bridge, camera shim, and tests
+ARCHITECTURE.md     Architecture notes
 ```
+
+### iOS support status
+
+iOS support is **complete at emulator level**:
+- UI consistency, `UIScene` lifecycle, CoreBluetooth GATT peripheral/central transport, screen-flash brightness control, and `CameraSafetyGuard.m` (guarding unsupported `AVCaptureDevice` AE/AF/flash setters) are integrated on `main`.
+- Unsigned `iphoneos` / `iphonesimulator` builds are built in `.github/workflows/ios-build.yml`, and full BLE (via the BlueZ ↔ CoreBluetooth bridge) and webcam/photo face registration flows are verified on Linux with `x86Sim` (see `mobile/ble_attendance_mobile/ios/setup.md` and `tools/ios-emulator/README.md`).
+- Physical device TestFlight/App Store distribution awaits Apple Developer account enrollment.
 
 ---
 
