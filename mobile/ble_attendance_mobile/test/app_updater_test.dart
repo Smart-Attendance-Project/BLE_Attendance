@@ -1,12 +1,31 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ble_attendance_mobile/app_theme.dart';
 import 'package:ble_attendance_mobile/app_updater.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _DirectHttpOverrides extends HttpOverrides {}
+
+class _MockUpdaterAdapter implements HttpClientAdapter {
+  _MockUpdaterAdapter(this._handler);
+
+  final Future<ResponseBody> Function(RequestOptions options) _handler;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) =>
+      _handler(options);
+
+  @override
+  void close({bool force = false}) {}
+}
 
 void main() {
   group('AppUpdater version parsing & selection', () {
@@ -319,6 +338,102 @@ void main() {
 
       appUpdaterService.downloadState.value = const UpdateDownloadIdle();
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Resilient update check & Atom fallback', () {
+    test('falls back to releases.atom + SHA256SUMS.txt on HTTP 403 rate limit',
+        () async {
+      final arm64Hash = 'b' * 64;
+      final arm32Hash = 'c' * 64;
+      final dio = Dio();
+      dio.httpClientAdapter = _MockUpdaterAdapter((options) async {
+        final uri = options.uri.toString();
+        if (uri.contains('/repos/example/app/releases')) {
+          return ResponseBody.fromString(
+            '{"message":"API rate limit exceeded"}',
+            403,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        }
+        if (uri == 'https://github.com/example/app/releases.atom') {
+          return ResponseBody.fromString(
+            '''<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>BLE Attendance 4.2.0+148 (abcdef1)</title>
+    <link rel="alternate" href="https://github.com/example/app/releases/tag/v4.2.0-148-abcdef1"/>
+  </entry>
+</feed>''',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/atom+xml'],
+            },
+          );
+        }
+        if (uri ==
+            'https://github.com/example/app/releases/download/v4.2.0-148-abcdef1/SHA256SUMS.txt') {
+          return ResponseBody.fromString(
+            '$arm64Hash  ble_attendance-arm64-v4.2.0-148-abcdef1.apk\n'
+            '$arm32Hash  ble_attendance-arm32-v4.2.0-148-abcdef1.apk\n',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['text/plain'],
+            },
+          );
+        }
+        return ResponseBody.fromString('Not Found', 404);
+      });
+
+      final updater = AppUpdaterService(dio: dio, repos: const ['example/app']);
+      final update = await updater.checkForUpdateWithLocalInfo(
+        const LocalAppInfo(
+          versionName: '4.1.0',
+          versionCode: 147,
+          supportedAbis: ['arm64-v8a'],
+        ),
+      );
+
+      expect(update, isNotNull);
+      expect(update!.versionName, '4.2.0');
+      expect(update.versionCode, 148);
+      expect(update.asset.name, 'ble_attendance-arm64-v4.2.0-148-abcdef1.apk');
+      expect(update.asset.sha256, arm64Hash);
+      expect(
+        update.asset.downloadUrl,
+        'https://github.com/example/app/releases/download/v4.2.0-148-abcdef1/ble_attendance-arm64-v4.2.0-148-abcdef1.apk',
+      );
+      expect(updater.availableUpdate.value?.tagName, 'v4.2.0-148-abcdef1');
+    });
+
+    test('throws instead of claiming Up to Date when all repos fail', () async {
+      final dio = Dio();
+      dio.httpClientAdapter = _MockUpdaterAdapter((options) async {
+        return ResponseBody.fromString(
+          jsonEncode({'message': 'Not Found'}),
+          404,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        );
+      });
+
+      final updater = AppUpdaterService(
+        dio: dio,
+        repos: const ['private/repo-a', 'private/repo-b'],
+      );
+      await expectLater(
+        () => updater.checkForUpdateWithLocalInfo(
+          const LocalAppInfo(
+            versionName: '4.1.0',
+            versionCode: 13,
+            supportedAbis: ['arm64-v8a'],
+          ),
+        ),
+        throwsA(isA<DioException>()),
+      );
     });
   });
 }

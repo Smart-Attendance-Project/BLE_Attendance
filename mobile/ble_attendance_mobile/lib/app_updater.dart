@@ -336,6 +336,89 @@ AppUpdateInfo? findLatestUpdateFromReleases(
   return best;
 }
 
+class ParsedAtomReleaseEntry {
+  const ParsedAtomReleaseEntry({
+    required this.tagName,
+    required this.title,
+    required this.htmlUrl,
+  });
+
+  final String tagName;
+  final String title;
+  final String htmlUrl;
+}
+
+/// Parses GitHub `releases.atom` XML entries cleanly without REST API rate limits.
+List<ParsedAtomReleaseEntry> parseReleaseTagsFromAtomXml(String xml) {
+  final entries = <ParsedAtomReleaseEntry>[];
+  final entryMatches = RegExp(
+    r'<entry\b[^>]*>([\s\S]*?)</entry>',
+    caseSensitive: false,
+  ).allMatches(xml);
+
+  for (final m in entryMatches) {
+    final block = m.group(1) ?? '';
+    final linkMatch = RegExp(
+      r'''<link\b[^>]*href=["']([^"']+/releases/tag/([^"'/?#]+))["']''',
+      caseSensitive: false,
+    ).firstMatch(block);
+    final rawTag = linkMatch != null ? Uri.decodeComponent(linkMatch.group(2)!) : '';
+    final href = linkMatch?.group(1) ?? '';
+    if (rawTag.isEmpty) continue;
+
+    final titleMatch = RegExp(
+      r'<title\b[^>]*>([\s\S]*?)</title>',
+      caseSensitive: false,
+    ).firstMatch(block);
+    final rawTitle = (titleMatch?.group(1) ?? rawTag)
+        .replaceAll(RegExp(r'<[^>]+>'), '')
+        .replaceAll('&amp;', '&')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .trim();
+
+    entries.add(
+      ParsedAtomReleaseEntry(
+        tagName: rawTag,
+        title: rawTitle.isEmpty ? rawTag : rawTitle,
+        htmlUrl: href,
+      ),
+    );
+  }
+  return entries;
+}
+
+/// Parses `SHA256SUMS.txt` lines (`<sha256>  <filename>`) into verified APK assets.
+List<ReleaseApkAsset> parseSha256SumsAssets(
+  String sumsText, {
+  required String repo,
+  required String tagName,
+}) {
+  final assets = <ReleaseApkAsset>[];
+  final encodedTag = Uri.encodeComponent(tagName);
+  for (final rawLine in sumsText.split('\n')) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    final match = RegExp(r'^([0-9a-fA-F]{64})\s+\*?([^\s]+)$').firstMatch(line);
+    if (match == null) continue;
+    final sha256 = match.group(1)!.toLowerCase();
+    final filename = match.group(2)!;
+    if (!filename.toLowerCase().endsWith('.apk')) continue;
+    assets.add(
+      ReleaseApkAsset(
+        name: filename,
+        downloadUrl:
+            'https://github.com/$repo/releases/download/$encodedTag/$filename',
+        sizeBytes: 0,
+        sha256: sha256,
+        state: 'uploaded',
+      ),
+    );
+  }
+  return assets;
+}
+
 bool _isTransientHttpStatus(int code) =>
     code == 408 || code == 425 || code == 429 || code >= 500;
 
@@ -501,6 +584,7 @@ class AppUpdaterService {
                 receiveTimeout: const Duration(seconds: 15),
                 headers: const {
                   'Accept': 'application/vnd.github+json',
+                  'User-Agent': 'BLE-Attendance-Android',
                 },
               ),
             ),
@@ -523,7 +607,17 @@ class AppUpdaterService {
   bool _downloadActive = false;
   Future<void>? _downloadFuture;
 
-  static bool _autoCheckedThisSession = false;
+  bool _autoCheckSucceeded = false;
+  bool _autoPromptShown = false;
+  Future<AppUpdateInfo?>? _inFlightAutoCheck;
+
+  @visibleForTesting
+  void resetAutoCheckStateForTesting() {
+    _autoCheckSucceeded = false;
+    _autoPromptShown = false;
+    _inFlightAutoCheck = null;
+    availableUpdate.value = null;
+  }
 
   Future<LocalAppInfo> getLocalAppInfo() async {
     if (kIsWeb || !Platform.isAndroid) {
@@ -575,37 +669,139 @@ class AppUpdaterService {
     } catch (_) {}
   }
 
-  Future<AppUpdateInfo?> _checkRepo(String repo, LocalAppInfo local) async {
+  Future<({AppUpdateInfo? update, bool succeeded, Object? error})>
+      _checkRepoViaAtom(String repo, LocalAppInfo local) async {
+    try {
+      final atomResp = await _dio.get<String>(
+        'https://github.com/$repo/releases.atom',
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: const {'Accept': 'application/atom+xml,application/xml,*/*'},
+        ),
+      );
+      final atomXml = atomResp.data;
+      if (atomXml == null || atomXml.isEmpty) {
+        return (update: null, succeeded: true, error: null);
+      }
+
+      final entries = parseReleaseTagsFromAtomXml(atomXml);
+      AppUpdateInfo? best;
+      for (final entry in entries) {
+        final parsed = parseReleaseTagVersion(entry.tagName);
+        if (parsed == null) continue;
+        if (!isRemoteUpdateNewer(
+          localVersionName: local.versionName,
+          localVersionCode: local.versionCode,
+          remoteVersionName: parsed.versionName,
+          remoteVersionCode: parsed.versionCode,
+        )) {
+          continue;
+        }
+        if (best != null &&
+            !isRemoteUpdateNewer(
+              localVersionName: best.versionName,
+              localVersionCode: best.versionCode,
+              remoteVersionName: parsed.versionName,
+              remoteVersionCode: parsed.versionCode,
+            )) {
+          continue;
+        }
+
+        try {
+          final encodedTag = Uri.encodeComponent(entry.tagName);
+          final sumsResp = await _dio.get<String>(
+            'https://github.com/$repo/releases/download/$encodedTag/SHA256SUMS.txt',
+            options: Options(responseType: ResponseType.plain),
+          );
+          final sumsText = sumsResp.data;
+          if (sumsText == null || sumsText.isEmpty) continue;
+          final assets = parseSha256SumsAssets(
+            sumsText,
+            repo: repo,
+            tagName: entry.tagName,
+          );
+          final bestAsset = selectBestApkAsset(assets, local.supportedAbis);
+          if (bestAsset == null) continue;
+
+          best = AppUpdateInfo(
+            tagName: entry.tagName,
+            releaseName: entry.title,
+            versionName: parsed.versionName,
+            versionCode: parsed.versionCode,
+            releaseNotes: '',
+            asset: bestAsset,
+            htmlUrl: entry.htmlUrl,
+          );
+        } catch (_) {
+          continue;
+        }
+      }
+      return (update: best, succeeded: true, error: null);
+    } catch (e) {
+      return (update: null, succeeded: false, error: e);
+    }
+  }
+
+  Future<({AppUpdateInfo? update, bool succeeded, Object? error})> _checkRepo(
+    String repo,
+    LocalAppInfo local,
+  ) async {
     try {
       final resp = await _dio.get<List<dynamic>>(
         'https://api.github.com/repos/$repo/releases',
         queryParameters: const {'per_page': 20},
       );
       final releases = resp.data;
-      if (releases == null) return null;
-      return findLatestUpdateFromReleases(
+      if (releases == null) {
+        return (update: null, succeeded: true, error: null);
+      }
+      final found = findLatestUpdateFromReleases(
         releases,
         localVersionName: local.versionName,
         localVersionCode: local.versionCode,
         supportedAbis: local.supportedAbis,
         targetBranch: kTargetReleaseBranch,
       );
-    } catch (_) {
-      return null;
+      return (update: found, succeeded: true, error: null);
+    } on DioException catch (e) {
+      // Fall back to Atom + SHA256SUMS.txt when REST API hits rate limits
+      // or transient gateway/timeout errors, without masking 404 private repos.
+      final status = e.response?.statusCode;
+      if (status != 404) {
+        final atomResult = await _checkRepoViaAtom(repo, local);
+        if (atomResult.succeeded) return atomResult;
+      }
+      return (update: null, succeeded: false, error: e);
+    } catch (e) {
+      return (update: null, succeeded: false, error: e);
     }
   }
 
-  /// Queries all configured repos (skipping any 404/unreachable repo cleanly
-  /// like BitChord's `RELEASE_REPOS`) and returns the highest-version release.
+  /// Queries all configured repos (falling back to Atom when REST is throttled)
+  /// and returns the highest-version release. Throws if no repo is reachable.
   Future<AppUpdateInfo?> checkForUpdate() async {
     if (kIsWeb || !Platform.isAndroid) return null;
     final local = await getLocalAppInfo();
+    return checkForUpdateWithLocalInfo(local);
+  }
+
+  @visibleForTesting
+  Future<AppUpdateInfo?> checkForUpdateWithLocalInfo(LocalAppInfo local) async {
     final visited = <String>{};
     AppUpdateInfo? best;
+    var anySucceeded = false;
+    Object? lastError;
+
     for (final repo in repos) {
       final trimmed = repo.trim();
       if (trimmed.isEmpty || !visited.add(trimmed)) continue;
-      final candidate = await _checkRepo(trimmed, local);
+      final res = await _checkRepo(trimmed, local);
+      if (res.succeeded) {
+        anySucceeded = true;
+      } else if (res.error != null) {
+        lastError = res.error;
+      }
+      final candidate = res.update;
       if (candidate == null) continue;
       if (best == null ||
           isRemoteUpdateNewer(
@@ -617,9 +813,12 @@ class AppUpdaterService {
         best = candidate;
       }
     }
-    if (best != null) {
-      availableUpdate.value = best;
+
+    if (!anySucceeded && lastError != null) {
+      throw lastError;
     }
+
+    availableUpdate.value = best;
     return best;
   }
 
@@ -779,13 +978,29 @@ final AppUpdaterService appUpdaterService = AppUpdaterService();
 
 Future<void> checkForAppUpdateOnStartup(BuildContext context) async {
   if (kIsWeb || !Platform.isAndroid) return;
-  if (AppUpdaterService._autoCheckedThisSession) return;
-  AppUpdaterService._autoCheckedThisSession = true;
+  if (appUpdaterService._autoPromptShown) return;
 
   try {
-    await appUpdaterService.clearStaleCache();
-    final update = await appUpdaterService.checkForUpdate();
-    if (update == null || !context.mounted) return;
+    AppUpdateInfo? update = appUpdaterService.availableUpdate.value;
+    if (update == null && !appUpdaterService._autoCheckSucceeded) {
+      await appUpdaterService.clearStaleCache();
+      final future = appUpdaterService._inFlightAutoCheck ??=
+          appUpdaterService.checkForUpdate();
+      try {
+        update = await future;
+        appUpdaterService._autoCheckSucceeded = true;
+      } finally {
+        if (identical(appUpdaterService._inFlightAutoCheck, future)) {
+          appUpdaterService._inFlightAutoCheck = null;
+        }
+      }
+    }
+    if (update == null ||
+        !context.mounted ||
+        appUpdaterService._autoPromptShown) {
+      return;
+    }
+    appUpdaterService._autoPromptShown = true;
     await showAppUpdateDialog(
       context,
       preloadedUpdate: update,

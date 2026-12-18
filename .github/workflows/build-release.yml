@@ -144,6 +144,7 @@ jobs:
           for attempt in 1 2; do
             flutter build apk --release --split-per-abi \
               --target-platform android-arm64,android-arm \
+              --dart-define=GITHUB_RELEASES_REPO="${{ github.repository }}" \
               --build-name="${{ steps.version.outputs.version_name }}" \
               --build-number="${{ steps.version.outputs.version_code }}" && break
             if [ "$attempt" -eq 2 ]; then
