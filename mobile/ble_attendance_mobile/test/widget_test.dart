@@ -51,10 +51,15 @@ void main() {
 
     // Toggle dark mode from login screen
     expect(find.byIcon(Icons.dark_mode_outlined), findsOneWidget);
+    final lightLogo = tester.widget<Image>(find.byType(Image)).image as AssetImage;
+    expect(lightLogo.assetName, 'assets/ble_logo.png');
+
     await tester.tap(find.byIcon(Icons.dark_mode_outlined));
     await tester.pumpAndSettle();
     expect(appThemeController.value, ThemeMode.dark);
     expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
+    final darkLogo = tester.widget<Image>(find.byType(Image)).image as AssetImage;
+    expect(darkLogo.assetName, 'assets/ble_logo_dark.png');
 
     // Role selector appears only in Registration mode
     await tester.tap(find.text('New user? Register'));

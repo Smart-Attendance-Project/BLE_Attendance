@@ -479,10 +479,14 @@ class _LoginPageState extends State<LoginPage> {
                         decoration: BoxDecoration(
                           color: p.surface,
                           borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: p.border),
+                          border: Border.all(
+                            color: isDark ? p.borderStrong : p.border,
+                          ),
                         ),
                         child: Image.asset(
-                          'assets/ble_logo.png',
+                          isDark
+                              ? 'assets/ble_logo_dark.png'
+                              : 'assets/ble_logo.png',
                           fit: BoxFit.contain,
                           errorBuilder: (context, error, stackTrace) => Icon(
                             Icons.school_rounded,

@@ -74,6 +74,7 @@ flutter:
     - assets/silentface.tflite
     - assets/c88fc349.bin
     - assets/ble_logo.png
+    - assets/ble_logo_dark.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:
