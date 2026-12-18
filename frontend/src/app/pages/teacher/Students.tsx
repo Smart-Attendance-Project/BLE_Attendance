@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { UserPlus } from "lucide-react";
 import { addStudent, getMyDivisions, listBatches, getDivisionStudents } from "../../../api/endpoints";
+import { extractErrorMessage } from "../../../utils/security";
 import { Button } from "../../ui/button";
 import { PageHeader, Panel, EmptyState, Field } from "../../components/shared/Primitives";
 import { StatusChip } from "../../components/shared/StatusChip";
@@ -24,7 +25,7 @@ export function Students() {
       setErr("");
       setShowForm(false);
     },
-    onError: (e: any) => setErr(e.response?.data?.detail || "Error adding student"),
+    onError: (e: unknown) => setErr(extractErrorMessage(e, "Error adding student")),
   });
 
   return (

@@ -28,17 +28,20 @@ func exportAttendance(r *request) any {
 	type attendanceKey struct{ sessionID, studentID string }
 	present := map[attendanceKey]bool{}
 	unreviewed := map[string]bool{}
+	attendanceCounts := map[string]int{}
 	if len(sessionIDs) != 0 {
 		for _, row := range r.all(`SELECT session_id,student_user_id,is_present,COALESCE(overridden_by_teacher,false) AS overridden_by_teacher FROM attendance WHERE session_id=ANY($1)`, sessionIDs) {
 			sid := textValue(row["session_id"])
 			present[attendanceKey{sid, textValue(row["student_user_id"])}] = flag(row["is_present"])
+			attendanceCounts[sid]++
 			if !flag(row["overridden_by_teacher"]) {
 				unreviewed[sid] = true
 			}
 		}
 	}
 	for _, session := range sessions {
-		if flag(session["attendance_review_required"]) && !flag(session["attendance_locked"]) && unreviewed[textValue(session["id"])] {
+		sid := textValue(session["id"])
+		if flag(session["attendance_review_required"]) && !flag(session["attendance_locked"]) && (unreviewed[sid] || attendanceCounts[sid] == 0) {
 			fail(409, "Review and lock attendance for every session in the export range")
 		}
 	}
@@ -58,7 +61,11 @@ func exportAttendance(r *request) any {
 	check(writer.SetRow("A1", header))
 	for i, student := range students {
 		studentID := textValue(student["id"])
-		cells := []any{student["student_id"]}
+		rawID := textValue(student["student_id"])
+		if len(rawID) > 0 && (rawID[0] == '=' || rawID[0] == '+' || rawID[0] == '-' || rawID[0] == '@' || rawID[0] == '\t' || rawID[0] == '\r') {
+			rawID = "'" + rawID
+		}
+		cells := []any{rawID}
 		for _, sessionID := range sessionIDs {
 			cell := "A"
 			if present[attendanceKey{sessionID, studentID}] {

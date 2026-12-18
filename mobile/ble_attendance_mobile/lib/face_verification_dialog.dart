@@ -374,6 +374,12 @@ class _FaceVerificationDialogState extends State<FaceVerificationDialog> {
         _handleFailedAttempt('No face detected during capture.');
         return;
       }
+      if (faces.length > 1) {
+        _handleFailedAttempt(
+          'Multiple faces detected. Ensure only your face is in frame.',
+        );
+        return;
+      }
 
       final rawImage = img.decodeImage(bytes);
       if (rawImage == null) {

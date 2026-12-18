@@ -24,8 +24,10 @@ import (
 
 var (
 	studentIDPattern = regexp.MustCompile(`^D?[0-9]{2}[A-Z]{2,5}[0-9]{3}$`)
+	teacherIDPattern = regexp.MustCompile(`^[A-Z0-9_-]{3,16}$`)
 	passlibBase64    = base64.NewEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./").WithPadding(base64.NoPadding)
 	ist              = time.FixedZone("IST", 5*3600+30*60)
+	dummyHash        = hashPassword("constant-time-dummy-password")
 )
 
 const userFields = "id, full_name, role, student_id, teacher_id, admin_id, COALESCE(is_super_admin, false) AS is_super_admin"
@@ -88,9 +90,17 @@ func allowedAlgorithm(algorithm string) bool {
 	return algorithm == "HS256" || algorithm == "HS384" || algorithm == "HS512"
 }
 
-func (s *server) issueToken(subject string) string {
-	token := jwt.NewWithClaims(jwt.GetSigningMethod(s.jwtAlgorithm), jwt.RegisteredClaims{
-		Subject: subject, ExpiresAt: jwt.NewNumericDate(time.Now().Add(s.jwtLifetime)),
+type authClaims struct {
+	Ver int `json:"ver"`
+	jwt.RegisteredClaims
+}
+
+func (s *server) issueToken(subject string, tokenVersion int) string {
+	token := jwt.NewWithClaims(jwt.GetSigningMethod(s.jwtAlgorithm), authClaims{
+		Ver: tokenVersion,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject: subject, ExpiresAt: jwt.NewNumericDate(time.Now().Add(s.jwtLifetime)),
+		},
 	})
 	encoded, err := token.SignedString(s.secret)
 	check(err)
@@ -119,25 +129,31 @@ func (s *server) authenticated(r *request) object {
 		}
 		return user
 	}
-	claims := &jwt.RegisteredClaims{}
+	claims := &authClaims{}
 	parsed, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) {
 		return s.secret, nil
 	}, jwt.WithValidMethods([]string{s.jwtAlgorithm}))
 	if err != nil || !parsed.Valid || claims.Subject == "" {
 		panic(credentialsError)
 	}
-	user := r.one("SELECT "+userFields+" FROM users WHERE id = $1", claims.Subject)
-	if user == nil {
+	user := r.one("SELECT "+userFields+", COALESCE(token_version, 0) AS token_version FROM users WHERE id = $1", claims.Subject)
+	if user == nil || integer(user["token_version"]) != int64(claims.Ver) {
 		panic(credentialsError)
 	}
+	delete(user, "token_version")
 	return user
 }
 
 func (s *server) authenticateWithAudit(r *request, identifier, password string) object {
 	s.limitLogin(r, identifier)
-	user := r.one("SELECT "+userFields+", password_hash FROM users WHERE student_id=$1 OR teacher_id=$1 OR admin_id=$1 LIMIT 1", identifier)
+	user := r.one("SELECT "+userFields+", password_hash, COALESCE(token_version, 0) AS token_version FROM users WHERE student_id=$1 OR teacher_id=$1 OR admin_id=$1 LIMIT 1", identifier)
 	target := s.loginTarget(identifier)
-	if user == nil || !verifyPassword(password, textValue(user["password_hash"])) {
+	if user == nil {
+		_ = verifyPassword(password, dummyHash)
+		s.audit(r, s.db, "login", target, nil, nil, "denied", nil)
+		fail(401, "Invalid credentials")
+	}
+	if !verifyPassword(password, textValue(user["password_hash"])) {
 		s.audit(r, s.db, "login", target, nil, nil, "denied", nil)
 		fail(401, "Invalid credentials")
 	}
@@ -159,7 +175,7 @@ func (s *server) login(r *request) any {
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	return object{
-		"access_token": s.issueToken(textValue(user["id"])), "token_type": "bearer",
+		"access_token": s.issueToken(textValue(user["id"]), int(integer(user["token_version"]))), "token_type": "bearer",
 		"role": user["role"], "full_name": user["full_name"], "user_id": user["id"],
 		"division_ids": ids, "enrollments": enrollments,
 	}
@@ -222,7 +238,10 @@ func createUser(r *request, role string, identifier any, superAdmin bool) object
 		}
 		studentID, duplicate = identifier, "Student ID already exists"
 	case "teacher":
-		teacherID, duplicate = identifier, "Teacher ID already exists"
+		if !teacherIDPattern.MatchString(strings.ToUpper(strings.TrimSpace(textValue(identifier)))) {
+			fail(422, "Invalid teacher ID format")
+		}
+		teacherID, duplicate = strings.ToUpper(strings.TrimSpace(textValue(identifier))), "Teacher ID already exists"
 	case "admin":
 		adminID, duplicate = identifier, "Admin ID already exists"
 	}
@@ -238,22 +257,31 @@ func createUser(r *request, role string, identifier any, superAdmin bool) object
 	return user
 }
 
-func register(r *request) any {
+func (s *server) register(r *request) any {
+	if ip := sourceIP(r.Request); ip != "" {
+		s.enforceLimits(r, quotaRule{scope: []string{"register-ip", ip}, quota: 10, seconds: 900, cost: 1})
+	}
 	body := r.args()
 	role := textValue(body["role"])
 	if role == "admin" {
 		fail(400, "Use admin endpoints to create admin accounts")
 	}
-	return createUser(r, role, body["identifier"], false)
+	return createUser(r, role, strings.ToUpper(strings.TrimSpace(textValue(body["identifier"]))), false)
 }
 
 func addStudent(r *request) any {
 	return r.transaction(func() any {
 		body := r.args()
-		student := createUser(r, "student", body["student_id"], false)
-		if body["division_id"] != nil && body["division_id"] != int64(0) {
-			r.exec("INSERT INTO division_students (student_user_id,division_id,batch_id) VALUES ($1,$2,$3)", student["id"], body["division_id"], body["batch_id"])
+		divID := body["division_id"]
+		if divID == nil || divID == int64(0) {
+			fail(422, "Division ID is required")
 		}
+		assigned := r.one("SELECT id FROM teacher_assignments WHERE teacher_user_id=$1 AND division_id=$2 LIMIT 1", r.user["id"], divID)
+		if assigned == nil {
+			fail(403, "Not assigned to this division")
+		}
+		student := createUser(r, "student", body["student_id"], false)
+		r.exec("INSERT INTO division_students (student_user_id,division_id,batch_id) VALUES ($1,$2,$3)", student["id"], divID, body["batch_id"])
 		return student
 	})
 }
@@ -270,20 +298,31 @@ func addAdmin(r *request) any {
 	return createUser(r, "admin", r.args()["admin_id"], superAdmin)
 }
 
-func changePassword(r *request) any {
-	return r.transaction(func() any {
+func (s *server) changePassword(r *request) any {
+	r.transaction(func() any {
 		password := r.one("SELECT password_hash FROM users WHERE id=$1 FOR UPDATE", r.user["id"])
 		body := r.args()
-		if !verifyPassword(textValue(body["old_password"]), textValue(password["password_hash"])) {
+		oldPassword, okOld := body["old_password"].(string)
+		newPassword, okNew := body["new_password"].(string)
+		if !okOld || !okNew {
+			fail(422, "Passwords must be strings")
+		}
+		if !verifyPassword(oldPassword, textValue(password["password_hash"])) {
 			fail(400, "Current password is incorrect")
 		}
-		newPassword := textValue(body["new_password"])
-		if utf8.RuneCountInString(newPassword) < 6 {
-			fail(422, "New password must be at least 6 characters")
+		newLen := utf8.RuneCountInString(newPassword)
+		if newLen < 6 || newLen > 128 || utf8.RuneCountInString(oldPassword) > 128 {
+			fail(422, "New password must be 6 to 128 characters")
 		}
-		r.exec("UPDATE users SET password_hash=$2 WHERE id=$1", r.user["id"], hashPassword(newPassword))
-		return message("Password changed successfully")
+		r.exec("UPDATE users SET password_hash=$2, token_version=COALESCE(token_version,0)+1 WHERE id=$1", r.user["id"], hashPassword(newPassword))
+		r.exec("DELETE FROM browser_sessions WHERE user_id=$1", r.user["id"])
+		return nil
 	})
+	r.cookies = append(r.cookies, &http.Cookie{
+		Name: s.browserCookieName(), Value: "", Path: "/", Expires: time.Unix(0, 0).UTC(),
+		MaxAge: -1, Secure: s.appEnv != "dev", HttpOnly: true, SameSite: http.SameSiteStrictMode,
+	})
+	return message("Password changed successfully")
 }
 
 func (s *server) faceProfile(r *request) any {
@@ -361,15 +400,25 @@ func (s *server) storeFace(r *request, reRegister bool) any {
 	}
 	s.enforceLimits(r, quotaRule{scope: []string{"face-register", userID}, quota: 6, seconds: 600, cost: 1})
 	embedding, _ := r.args()["embedding"].([]any)
-	if len(embedding) == 0 {
+	if len(embedding) == 0 || len(embedding) > 1024 {
 		s.audit(r, s.db, auditAction, userID, r.user, nil, "denied", nil)
-		fail(422, "embedding must be a list of floats")
+		fail(422, "embedding must be a list of finite floats")
+	}
+	for _, value := range embedding {
+		if _, valid := numeric(value); !valid {
+			s.audit(r, s.db, auditAction, userID, r.user, nil, "denied", nil)
+			fail(422, "embedding must be a list of finite floats")
+		}
 	}
 	return r.transaction(func() any {
 		data := r.one("SELECT face_embedding, face_reg_timestamps FROM users WHERE id=$1 FOR UPDATE", userID)
+		existing, _ := data["face_embedding"].([]any)
+		if !reRegister && len(existing) > 0 {
+			s.audit(r, s.db, auditAction, userID, r.user, nil, "denied", nil)
+			fail(409, "Face already registered; use re-register-face")
+		}
 		rawTimestamps, _ := data["face_reg_timestamps"].([]any)
 		timestamps := checkAndUpdateFaceRegTimestamps(rawTimestamps, time.Now().In(ist))
-		existing, _ := data["face_embedding"].([]any)
 		var embeddings []any
 		if reRegister && len(existing) > 0 {
 			primary, ok := existing[0].([]any)
@@ -385,11 +434,12 @@ func (s *server) storeFace(r *request, reRegister bool) any {
 				a, validA := numeric(value)
 				b, validB := numeric(embedding[i])
 				if !validA || !validB {
-					panic(fmt.Errorf("stored or supplied face vector is non-numeric"))
+					fail(422, "Invalid embedding values")
 				}
 				distance += (a - b) * (a - b)
 			}
-			if math.Sqrt(distance) >= 0.85 {
+			root := math.Sqrt(distance)
+			if math.IsNaN(root) || math.IsInf(root, 0) || root >= 0.85 {
 				s.audit(r, s.db, auditAction, userID, r.user, nil, "denied", nil)
 				fail(400, "Face does not match original profile.")
 			}
@@ -407,14 +457,8 @@ func (s *server) storeFace(r *request, reRegister bool) any {
 }
 
 func numeric(value any) (float64, bool) {
-	switch input := value.(type) {
-	case float64:
+	if input, ok := value.(float64); ok && !math.IsNaN(input) && !math.IsInf(input, 0) {
 		return input, true
-	case bool:
-		if input {
-			return 1, true
-		}
-		return 0, true
 	}
 	return 0, false
 }

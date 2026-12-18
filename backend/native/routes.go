@@ -4,12 +4,12 @@ import "net/http"
 
 func (s *server) routes() {
 	s.route(http.MethodGet, "/health", "", func(*request) any { return object{"status": "ok"} })
-	s.route(http.MethodPost, "/auth/register", "", register)
+	s.route(http.MethodPost, "/auth/register", "", s.register)
 	s.route(http.MethodPost, "/auth/login", "", s.login)
 	s.route(http.MethodPost, "/auth/web/login", "web-origin", s.browserLogin)
 	s.route(http.MethodPost, "/auth/web/logout", "web-origin", s.browserLogout)
 	s.route(http.MethodGet, "/auth/me", "user", func(r *request) any { return r.user })
-	s.route(http.MethodPost, "/auth/change-password", "user", changePassword)
+	s.route(http.MethodPost, "/auth/change-password", "user", s.changePassword)
 	s.route(http.MethodPost, "/auth/register-face", "user", func(r *request) any { return s.storeFace(r, false) })
 	s.route(http.MethodGet, "/auth/face-profile", "user", s.faceProfile)
 	s.route(http.MethodPost, "/auth/re-register-face", "user", func(r *request) any { return s.storeFace(r, true) })

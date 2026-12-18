@@ -232,7 +232,19 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			plainTextReply(w, http.StatusInternalServerError, "Internal Server Error")
 		}
 	}()
-	if _, err := r.Cookie(s.browserCookieName()); err == nil || strings.HasPrefix(r.URL.Path, "/auth/web/") {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	if s.appEnv != "dev" {
+		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+	}
+	if _, err := r.Cookie(s.browserCookieName()); err == nil ||
+		strings.HasPrefix(r.URL.Path, "/auth/web/") ||
+		r.URL.Path == "/auth/login" ||
+		r.URL.Path == "/auth/register" ||
+		r.URL.Path == "/auth/face-profile" ||
+		r.URL.Path == "/auth/me" {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
@@ -243,13 +255,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if slices.Contains(s.allowedWebOrigins, origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Add("Vary", "Origin")
 		}
 	}
 	requestID := strings.ReplaceAll(uuid.NewString(), "-", "")
 	w.Header().Set("X-Request-ID", requestID)
 	if r.Method == http.MethodPost {
-		if limit, bounded := requestBodyLimits[r.URL.Path]; bounded {
+		if limit, bounded := bodyLimitFor(r.URL.Path); bounded {
 			if r.ContentLength > limit {
 				fail(http.StatusRequestEntityTooLarge, "Request body too large")
 			}
@@ -304,7 +317,7 @@ func (s *server) handlePreflight(w http.ResponseWriter, r *http.Request, origin,
 				continue
 			}
 			switch header {
-			case "accept", "accept-language", "authorization", "content-language", "content-type":
+			case "accept", "accept-language", "authorization", "content-language", "content-type", "x-ble-web":
 			default:
 				failures = append(failures, "headers")
 			}
@@ -315,6 +328,7 @@ func (s *server) handlePreflight(w http.ResponseWriter, r *http.Request, origin,
 		return
 	}
 	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Allow-Credentials", "true")
 	w.Header().Add("Vary", "Origin")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE")
 	w.Header().Set("Access-Control-Max-Age", "600")
@@ -445,8 +459,12 @@ func run() error {
 	if err := initializeSchema(ctx, pool, dir); err != nil {
 		return err
 	}
+	jwtSecret := strings.TrimSpace(env("JWT_SECRET", "change-this-in-production"))
+	if appEnv != "dev" && (jwtSecret == "" || jwtSecret == "change-this-in-production" || len(jwtSecret) < 32) {
+		return errors.New("JWT_SECRET must be set to a strong secret (>= 32 chars) outside dev mode")
+	}
 	app := &server{
-		db: pool, secret: []byte(env("JWT_SECRET", "change-this-in-production")),
+		db: pool, secret: []byte(jwtSecret),
 		jwtAlgorithm: algorithm, jwtLifetime: time.Duration(minutes) * time.Minute,
 		appEnv: appEnv, allowedWebOrigins: allowedWebOrigins, auditIPEnabled: auditIPEnabled,
 		mux: http.NewServeMux(),
@@ -473,6 +491,8 @@ func run() error {
 }
 
 func (s *server) docs(dir string) error {
+	debugDocs := strings.EqualFold(env("DEBUG", "false"), "true")
+	exposeDocs := s.appEnv == "dev" || debugDocs
 	files := map[string]string{
 		"/openapi.json":         "openapi.json",
 		"/docs":                 "docs.html",
@@ -491,10 +511,12 @@ func (s *server) docs(dir string) error {
 				return err
 			}
 		}
-		s.mux.HandleFunc("GET "+endpoint, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", contentType)
-			_, _ = w.Write(data)
-		})
+		if exposeDocs {
+			s.mux.HandleFunc("GET "+endpoint, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", contentType)
+				_, _ = w.Write(data)
+			})
+		}
 	}
 	return nil
 }
@@ -506,6 +528,9 @@ func initializeSchema(ctx context.Context, pool *pgxpool.Pool, dir string) error
 	}
 	if _, err := pool.Exec(ctx, string(schema)); err != nil {
 		return errors.New("initialize PostgreSQL schema")
+	}
+	if _, err := pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return errors.New("migrate token_version column")
 	}
 	return nil
 }

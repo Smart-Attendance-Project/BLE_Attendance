@@ -1,4 +1,5 @@
 import io
+import os
 import secrets
 import math
 from collections import Counter
@@ -26,11 +27,11 @@ def _is_set(val) -> bool:
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from sqlalchemy import inspect, text, and_, desc, func, select
+from sqlalchemy import inspect, text, and_, delete, desc, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.abuse import (
-    Limit, SecurityRequestMiddleware, audit_event, audit_override, audit_request_id,
+    Limit, SecurityRequestMiddleware, _source_ip, audit_event, audit_override, audit_request_id,
     enforce_limits, limit_detections, limit_login, login_target,
 )
 from app.auth import (
@@ -42,7 +43,7 @@ from app.auth import (
 from app.config import settings
 from app.database import Base, engine, get_db
 from app.models import (
-    Attendance, Batch, Branch, Detection, Division, DivisionStudent,
+    Attendance, Batch, Branch, BrowserSession, Detection, Division, DivisionStudent,
     ScheduleSlot, Semester, Session as LectureSession, Subject,
     TeacherAssignment, User, UserRole,
 )
@@ -57,25 +58,84 @@ from app.schemas import (
 )
 from app.services import record_student_observation
 
-app = FastAPI(title="BLE Attendance API")
+_docs_disabled = settings.app_env != "dev" and not settings.debug
+app = FastAPI(
+    title="BLE Attendance API",
+    docs_url=None if _docs_disabled else "/docs",
+    redoc_url=None if _docs_disabled else "/redoc",
+    openapi_url=None if _docs_disabled else "/openapi.json",
+)
 app.add_middleware(SecurityRequestMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_web_origins,
+    allow_credentials=True,
     allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-BLE-Web"],
 )
 
+_SENSITIVE_NO_STORE_PATHS = {"/auth/login", "/auth/register", "/auth/face-profile", "/auth/me"}
+
+
 @app.middleware("http")
-async def prevent_browser_session_caching(request: Request, call_next):
+async def apply_security_headers(request: Request, call_next):
     response = await call_next(request)
-    if browser_cookie_name() in request.cookies or request.url.path.startswith("/auth/web/"):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=()",
+    )
+    if settings.app_env != "dev" or request.url.scheme == "https":
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=63072000; includeSubDomains",
+        )
+    if (
+        browser_cookie_name() in request.cookies
+        or request.url.path.startswith("/auth/web/")
+        or request.url.path in _SENSITIVE_NO_STORE_PATHS
+    ):
         response.headers["Cache-Control"] = "no-store"
     return response
 
 
 STUDENT_ID_PATTERN = re.compile(r"^(?:\d{2}[A-Z]{2,5}\d{3}|D\d{2}[A-Z]{2,5}\d{3})$")
+TEACHER_ID_PATTERN = re.compile(r"^[A-Z0-9_-]{3,16}$")
+
+
+def _sanitize_excel_cell(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def _validate_embedding(raw: object) -> list[float] | None:
+    if not isinstance(raw, list) or not (1 <= len(raw) <= 1024):
+        return None
+    out: list[float] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            return None
+        out.append(float(item))
+    return out
+
+
+def _validate_division_and_batch(
+    db: Session, division_id: int | None, batch_id: int | None,
+) -> None:
+    if division_id is not None and db.get(Division, division_id) is None:
+        raise HTTPException(status_code=404, detail="Division not found")
+    if batch_id is not None:
+        batch = db.get(Batch, batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail="Batch not found")
+        if division_id is not None and batch.division_id != division_id:
+            raise HTTPException(status_code=422, detail="Batch does not belong to division")
 
 
 def _run_migrations(engine):
@@ -127,6 +187,8 @@ def _run_migrations(engine):
                 conn.execute(text("ALTER TABLE users ADD COLUMN face_embedding JSON"))
             if "face_reg_timestamps" not in cols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN face_reg_timestamps JSON"))
+            if "token_version" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"))
         if "divisions" in tables:
             cols = {c["name"] for c in inspector.get_columns("divisions")}
             if "start_student_id" not in cols:
@@ -137,6 +199,8 @@ def _run_migrations(engine):
 
 @app.on_event("startup")
 def on_startup() -> None:
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        settings.assert_safe_for_production()
     Base.metadata.create_all(bind=engine)
     _run_migrations(engine)
 
@@ -149,19 +213,32 @@ def health_check():
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
 @app.post("/auth/register", response_model=UserOut)
-def register_user(payload: RegisterRequest, db: Session = Depends(get_db)):
+def register_user(
+    payload: RegisterRequest,
+    db: Session = Depends(get_db),
+    request: Request = None,
+):
+    ip = _source_ip(request)
+    if ip:
+        enforce_limits(db, Limit(("register-ip", ip), 10, 900))
+    identifier = payload.identifier.strip().upper()
+    full_name = " ".join(payload.full_name.split())
+    if len(full_name) < 2:
+        raise HTTPException(status_code=422, detail="Full name is too short")
     if payload.role == UserRole.student:
-        if not STUDENT_ID_PATTERN.match(payload.identifier):
+        if not STUDENT_ID_PATTERN.match(identifier):
             raise HTTPException(status_code=422, detail="Invalid student ID format")
-        if db.scalar(select(User).where(User.student_id == payload.identifier)):
+        if db.scalar(select(User).where(User.student_id == identifier)):
             raise HTTPException(status_code=409, detail="Student ID already exists")
-        user = User(full_name=payload.full_name, role=payload.role,
-                    student_id=payload.identifier, password_hash=hash_password(payload.password))
+        user = User(full_name=full_name, role=payload.role,
+                    student_id=identifier, password_hash=hash_password(payload.password))
     elif payload.role == UserRole.teacher:
-        if db.scalar(select(User).where(User.teacher_id == payload.identifier)):
+        if not TEACHER_ID_PATTERN.match(identifier):
+            raise HTTPException(status_code=422, detail="Invalid teacher ID format")
+        if db.scalar(select(User).where(User.teacher_id == identifier)):
             raise HTTPException(status_code=409, detail="Teacher ID already exists")
-        user = User(full_name=payload.full_name, role=payload.role,
-                    teacher_id=payload.identifier, password_hash=hash_password(payload.password))
+        user = User(full_name=full_name, role=payload.role,
+                    teacher_id=identifier, password_hash=hash_password(payload.password))
     else:
         raise HTTPException(status_code=400, detail="Use admin endpoints to create admin accounts")
     db.add(user)
@@ -187,7 +264,7 @@ def _authenticate_with_audit(db: Session, request: Request | None, identifier: s
 @app.post("/auth/login", response_model=TokenResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db), request: Request = None):
     user = _authenticate_with_audit(db, request, payload.identifier, payload.password)
-    token = create_access_token(subject=user.id)
+    token = create_access_token(subject=user.id, token_version=user.token_version or 0)
     # For students, include their enrolled division IDs so the mobile app
     # can filter BLE beacons locally without further server calls.
     div_ids: list[int] = []
@@ -231,17 +308,28 @@ def me(user: User = Depends(get_current_user)):
 @app.post("/auth/change-password")
 def change_password(
     payload: dict,
+    response: Response,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    old_pw = payload.get("old_password", "")
-    new_pw = payload.get("new_password", "")
-    if not verify_password(old_pw, user.password_hash):
+    old_pw = payload.get("old_password")
+    new_pw = payload.get("new_password")
+    if not isinstance(old_pw, str) or not isinstance(new_pw, str):
+        raise HTTPException(status_code=422, detail="Passwords must be strings")
+    if len(old_pw) > 128 or len(new_pw) < 6 or len(new_pw) > 128:
+        raise HTTPException(status_code=422, detail="New password must be 6 to 128 characters")
+    locked_user = db.get(User, user.id, with_for_update=True)
+    if locked_user is None:
+        raise HTTPException(status_code=401, detail="Could not validate credentials")
+    if not verify_password(old_pw, locked_user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
-    if len(new_pw) < 6:
-        raise HTTPException(status_code=422, detail="New password must be at least 6 characters")
-    user.password_hash = hash_password(new_pw)
+    locked_user.password_hash = hash_password(new_pw)
+    locked_user.token_version = (locked_user.token_version or 0) + 1
+    db.execute(delete(BrowserSession).where(BrowserSession.user_id == locked_user.id))
     db.commit()
+    response.delete_cookie(
+        browser_cookie_name(), secure=settings.app_env != "dev", httponly=True, samesite="strict",
+    )
     return {"message": "Password changed successfully"}
 
 
@@ -299,21 +387,27 @@ def register_face(
 ):
     """Save face embedding to DB. Called on first registration."""
     enforce_limits(db, Limit(("face-register", user.id), 6, 600))
-    embedding = payload.get("embedding")
-    if not embedding or not isinstance(embedding, list):
+    embedding = _validate_embedding(payload.get("embedding"))
+    if embedding is None:
         audit_event(db, request, "face.register", target_id=user.id, actor=user, outcome="denied")
         db.commit()
-        raise HTTPException(status_code=422, detail="embedding must be a list of floats")
+        raise HTTPException(status_code=422, detail="embedding must be a list of finite floats")
 
     from sqlalchemy.orm.attributes import flag_modified
 
-    now = _now_ist()
-    updated_timestamps = _check_and_update_face_reg_timestamps(user, now)
+    locked_user = db.get(User, user.id, with_for_update=True) or user
+    if locked_user.face_embedding:
+        audit_event(db, request, "face.register", target_id=user.id, actor=user, outcome="denied")
+        db.commit()
+        raise HTTPException(status_code=409, detail="Face already registered; use re-register-face")
 
-    user.face_embedding = [embedding]  # Save as a list containing the primary embedding
-    user.face_reg_timestamps = updated_timestamps
-    flag_modified(user, "face_reg_timestamps")
-    flag_modified(user, "face_embedding")
+    now = _now_ist()
+    updated_timestamps = _check_and_update_face_reg_timestamps(locked_user, now)
+
+    locked_user.face_embedding = [embedding]
+    locked_user.face_reg_timestamps = updated_timestamps
+    flag_modified(locked_user, "face_reg_timestamps")
+    flag_modified(locked_user, "face_embedding")
     audit_event(db, request, "face.register", target_id=user.id, actor=user)
     db.commit()
     return {"message": "Face registered", "face_registered": True}
@@ -346,20 +440,21 @@ def re_register_face(
 ):
     """Re-register face. Verifies similarity against the primary embedding and appends it."""
     enforce_limits(db, Limit(("face-register", user.id), 6, 600))
-    embedding = payload.get("embedding")
-    if not embedding or not isinstance(embedding, list):
+    embedding = _validate_embedding(payload.get("embedding"))
+    if embedding is None:
         audit_event(db, request, "face.re-register", target_id=user.id, actor=user, outcome="denied")
         db.commit()
-        raise HTTPException(status_code=422, detail="embedding must be a list of floats")
+        raise HTTPException(status_code=422, detail="embedding must be a list of finite floats")
 
     from sqlalchemy.orm.attributes import flag_modified
 
+    locked_user = db.get(User, user.id, with_for_update=True) or user
     now = _now_ist()
-    updated_timestamps = _check_and_update_face_reg_timestamps(user, now)
+    updated_timestamps = _check_and_update_face_reg_timestamps(locked_user, now)
 
     # Verify vector embedding matches existing registered face if present
-    if user.face_embedding:
-        existing_list = user.face_embedding
+    if locked_user.face_embedding:
+        existing_list = locked_user.face_embedding
         # Handle backward compatibility: migrate single list to list-of-lists
         if len(existing_list) > 0 and not isinstance(existing_list[0], list):
             existing_list = [existing_list]
@@ -369,27 +464,27 @@ def re_register_face(
             audit_event(db, request, "face.re-register", target_id=user.id, actor=user, outcome="denied")
             db.commit()
             raise HTTPException(status_code=422, detail="Invalid embedding dimensions")
-        
-        dist = math.sqrt(sum((a - b) ** 2 for a, b in zip(primary, embedding)))
+
+        dist = math.sqrt(sum((float(a) - b) ** 2 for a, b in zip(primary, embedding)))
         # 0.85 matches defaultThreshold in face_recognizer.dart
-        if dist >= 0.85:
+        if not math.isfinite(dist) or dist >= 0.85:
             audit_event(db, request, "face.re-register", target_id=user.id, actor=user, outcome="denied")
             db.commit()
             raise HTTPException(
                 status_code=400,
                 detail="Face does not match original profile."
             )
-        
+
         # Append new embedding alongside old ones
         existing_list.append(embedding)
-        user.face_embedding = existing_list
-        flag_modified(user, "face_embedding")
+        locked_user.face_embedding = existing_list
+        flag_modified(locked_user, "face_embedding")
     else:
-        user.face_embedding = [embedding]
-        flag_modified(user, "face_embedding")
+        locked_user.face_embedding = [embedding]
+        flag_modified(locked_user, "face_embedding")
 
-    user.face_reg_timestamps = updated_timestamps
-    flag_modified(user, "face_reg_timestamps")
+    locked_user.face_reg_timestamps = updated_timestamps
+    flag_modified(locked_user, "face_reg_timestamps")
     audit_event(db, request, "face.re-register", target_id=user.id, actor=user)
     db.commit()
     return {"message": "Face re-registered", "face_registered": True}
@@ -405,18 +500,22 @@ def start_session(payload: SessionCreateRequest, db: Session = Depends(get_db),
     assignment = db.get(TeacherAssignment, payload.assignment_id)
     if not assignment or assignment.teacher_user_id != teacher.id:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    db.get(User, teacher.id, with_for_update=True)
     active = db.scalar(select(LectureSession).where(
         and_(LectureSession.teacher_user_id == teacher.id, LectureSession.is_active.is_(True))
     ))
+    now = datetime.utcnow()
     if active:
-        now = datetime.utcnow()
         if active.starts_at and (now - active.starts_at > timedelta(hours=2)):
             active.is_active = False
+            active.finalization_open = False
             active.ends_at = active.starts_at + timedelta(hours=2)
             db.commit()
         else:
             raise HTTPException(status_code=409, detail="A session is already active")
-    starts_at = _to_naive_utc(payload.starts_at) or datetime.utcnow()
+    starts_at = _to_naive_utc(payload.starts_at) or now
+    if starts_at > now + timedelta(minutes=5):
+        raise HTTPException(status_code=422, detail="Session start time cannot be in the future")
     session = LectureSession(subject=payload.subject, teacher_user_id=teacher.id,
                              token=secrets.token_hex(8), assignment_id=payload.assignment_id,
                              starts_at=starts_at, attendance_review_required=True)
@@ -431,9 +530,12 @@ def end_session(session_id: str, ends_at: datetime | None = None,
                 db: Session = Depends(get_db),
                 teacher: User = Depends(require_role(UserRole.teacher))):
     session = _get_own_session(db, session_id, teacher.id, lock=True)
+    resolved_end = _to_naive_utc(ends_at) or datetime.utcnow()
+    if session.starts_at and resolved_end < session.starts_at:
+        raise HTTPException(status_code=422, detail="Session end time cannot precede start time")
     session.is_active = False
     session.finalization_open = False
-    session.ends_at = _to_naive_utc(ends_at) or datetime.utcnow()
+    session.ends_at = resolved_end
     db.commit()
     db.refresh(session)
     return _session_out(session)
@@ -463,6 +565,7 @@ def get_active_session(db: Session = Depends(get_db), current_user: User = Depen
     session = db.scalar(q.order_by(desc(LectureSession.starts_at)))
     if session and session.starts_at and (datetime.utcnow() - session.starts_at > timedelta(hours=2)):
         session.is_active = False
+        session.finalization_open = False
         session.ends_at = session.starts_at + timedelta(hours=2)
         db.commit()
         session = None
@@ -691,10 +794,13 @@ def teacher_sessions(
     )
     if _is_set(assignment_id):
         q = q.where(LectureSession.assignment_id == assignment_id)
-    if _is_set(from_date):
-        q = q.where(LectureSession.starts_at >= datetime.fromisoformat(from_date))
-    if _is_set(to_date):
-        q = q.where(LectureSession.starts_at <= datetime.fromisoformat(to_date + "T23:59:59"))
+    try:
+        if _is_set(from_date):
+            q = q.where(LectureSession.starts_at >= datetime.fromisoformat(from_date))
+        if _is_set(to_date):
+            q = q.where(LectureSession.starts_at <= datetime.fromisoformat(to_date + "T23:59:59"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid date format (expected YYYY-MM-DD)") from exc
     sessions = db.execute(q.order_by(desc(LectureSession.starts_at))).scalars().all()
     return [_session_out(s) for s in sessions]
 
@@ -722,8 +828,11 @@ def export_attendance_range(
     if not assignment or assignment.teacher_user_id != teacher.id:
         raise HTTPException(status_code=404, detail="Assignment not found")
 
-    from_dt = datetime.fromisoformat(from_date)
-    to_dt = datetime.fromisoformat(to_date + "T23:59:59")
+    try:
+        from_dt = datetime.fromisoformat(from_date)
+        to_dt = datetime.fromisoformat(to_date + "T23:59:59")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid date format (expected YYYY-MM-DD)") from exc
 
     sessions = db.execute(
         select(LectureSession).where(
@@ -748,17 +857,21 @@ def export_attendance_range(
     session_ids = [s.id for s in sessions]
     att_map = {}
     unreviewed_session_ids: set[str] = set()
+    attendance_count_by_session: Counter[str] = Counter()
     if session_ids:
         all_att = db.execute(
             select(Attendance).where(Attendance.session_id.in_(session_ids))
         ).scalars().all()
         for a in all_att:
             att_map[(a.session_id, a.student_user_id)] = a.is_present
+            attendance_count_by_session[a.session_id] += 1
             if not a.overridden_by_teacher:
                 unreviewed_session_ids.add(a.session_id)
 
     if any(
-        s.attendance_review_required and not s.attendance_locked and s.id in unreviewed_session_ids
+        s.attendance_review_required
+        and not s.attendance_locked
+        and (s.id in unreviewed_session_ids or attendance_count_by_session[s.id] == 0)
         for s in sessions
     ):
         raise HTTPException(status_code=409, detail="Review and lock attendance for every session in the export range")
@@ -774,7 +887,7 @@ def export_attendance_range(
 
     # Data rows
     for row, student in enumerate(students, 2):
-        ws.cell(row=row, column=1, value=student.student_id)
+        ws.cell(row=row, column=1, value=_sanitize_excel_cell(student.student_id))
         for col, s in enumerate(sessions, 2):
             is_present = att_map.get((s.id, student.id), False)
             ws.cell(row=row, column=col, value="P" if is_present else "A")
@@ -782,7 +895,8 @@ def export_attendance_range(
     output = io.BytesIO()
     wb.save(output)
     output.seek(0)
-    fname = f"attendance_{assignment.subject.code}_{from_date}_to_{to_date}.xlsx"
+    raw_fname = f"attendance_{assignment.subject.code}_{from_date}_to_{to_date}.xlsx"
+    fname = re.sub(r"[^A-Za-z0-9._-]", "_", raw_fname)
     return StreamingResponse(output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'})
@@ -793,17 +907,26 @@ def export_attendance_range(
 @app.post("/teacher/students", response_model=UserOut)
 def teacher_add_student(payload: CreateStudentIn, db: Session = Depends(get_db),
                         teacher: User = Depends(require_role(UserRole.teacher))):
+    if payload.division_id is None:
+        raise HTTPException(status_code=422, detail="Division ID is required")
+    _validate_division_and_batch(db, payload.division_id, payload.batch_id)
+    assigned = db.scalar(select(TeacherAssignment.id).where(
+        TeacherAssignment.teacher_user_id == teacher.id,
+        TeacherAssignment.division_id == payload.division_id,
+    ))
+    if not assigned:
+        raise HTTPException(status_code=403, detail="Not assigned to this division")
     if not STUDENT_ID_PATTERN.match(payload.student_id):
         raise HTTPException(status_code=422, detail="Invalid student ID format")
     if db.scalar(select(User).where(User.student_id == payload.student_id)):
         raise HTTPException(status_code=409, detail="Student ID already exists")
+    raw_password = payload.password or secrets.token_urlsafe(12)
     student = User(full_name=payload.full_name, role=UserRole.student,
-                   student_id=payload.student_id, password_hash=hash_password(payload.password))
+                   student_id=payload.student_id, password_hash=hash_password(raw_password))
     db.add(student)
     db.flush()
-    if payload.division_id:
-        db.add(DivisionStudent(student_user_id=student.id,
-                               division_id=payload.division_id, batch_id=payload.batch_id))
+    db.add(DivisionStudent(student_user_id=student.id,
+                           division_id=payload.division_id, batch_id=payload.batch_id))
     db.commit()
     db.refresh(student)
     return UserOut(id=student.id, full_name=student.full_name, role=student.role,
@@ -892,10 +1015,17 @@ def admin_list_admins(db: Session = Depends(get_db), _: User = Depends(require_a
 @app.post("/admin/semesters", response_model=SemesterOut)
 def create_semester(payload: SemesterIn, db: Session = Depends(get_db),
                     _: User = Depends(require_admin)):
+    try:
+        start_d = date.fromisoformat(payload.start_date)
+        end_d = date.fromisoformat(payload.end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid date format (expected YYYY-MM-DD)") from exc
+    if end_d < start_d:
+        raise HTTPException(status_code=422, detail="end_date cannot be before start_date")
     if payload.is_active:
         db.execute(text("UPDATE semesters SET is_active = FALSE"))
-    sem = Semester(name=payload.name, start_date=payload.start_date,
-                   end_date=payload.end_date, is_active=payload.is_active)
+    sem = Semester(name=payload.name, start_date=start_d,
+                   end_date=end_d, is_active=payload.is_active)
     db.add(sem)
     db.commit()
     db.refresh(sem)
@@ -1008,6 +1138,12 @@ def list_subjects(db: Session = Depends(get_db), _: User = Depends(get_current_u
 @app.post("/admin/assignments", response_model=AssignmentOut)
 def create_assignment(payload: AssignmentIn, db: Session = Depends(get_db),
                       _: User = Depends(require_admin)):
+    _validate_division_and_batch(db, payload.division_id, payload.batch_id)
+    teacher = db.get(User, payload.teacher_user_id)
+    if not teacher or teacher.role != UserRole.teacher:
+        raise HTTPException(status_code=404, detail="Teacher not found")
+    if db.get(Subject, payload.subject_id) is None:
+        raise HTTPException(status_code=404, detail="Subject not found")
     a = TeacherAssignment(teacher_user_id=payload.teacher_user_id,
                           subject_id=payload.subject_id, division_id=payload.division_id,
                           batch_id=payload.batch_id)
@@ -1116,12 +1252,14 @@ def delete_slot(slot_id: int, db: Session = Depends(get_db),
 @app.post("/admin/students", response_model=UserOut)
 def admin_create_student(payload: CreateStudentIn, db: Session = Depends(get_db),
                          _: User = Depends(require_admin)):
+    _validate_division_and_batch(db, payload.division_id, payload.batch_id)
     if not STUDENT_ID_PATTERN.match(payload.student_id):
         raise HTTPException(status_code=422, detail="Invalid student ID format")
     if db.scalar(select(User).where(User.student_id == payload.student_id)):
         raise HTTPException(status_code=409, detail="Student ID already exists")
+    raw_password = payload.password or secrets.token_urlsafe(12)
     student = User(full_name=payload.full_name, role=UserRole.student,
-                   student_id=payload.student_id, password_hash=hash_password(payload.password))
+                   student_id=payload.student_id, password_hash=hash_password(raw_password))
     db.add(student)
     db.flush()
     if payload.division_id:
@@ -1136,6 +1274,10 @@ def admin_create_student(payload: CreateStudentIn, db: Session = Depends(get_db)
 @app.post("/admin/division-students")
 def assign_student_to_division(payload: DivisionStudentIn, db: Session = Depends(get_db),
                                 _: User = Depends(require_admin)):
+    _validate_division_and_batch(db, payload.division_id, payload.batch_id)
+    student = db.get(User, payload.student_user_id)
+    if not student or student.role != UserRole.student:
+        raise HTTPException(status_code=404, detail="Student not found")
     existing = db.scalar(select(DivisionStudent).where(
         and_(DivisionStudent.student_user_id == payload.student_user_id,
              DivisionStudent.division_id == payload.division_id)
@@ -1276,6 +1418,8 @@ def batch_submit_attendance(
     request: Request = None,
 ):
     """Teacher phone submits final P/A list in one call at session end."""
+    if len(payload) > 500:
+        raise HTTPException(status_code=422, detail="Too many attendance decisions in one request")
     session = _get_own_session(db, session_id, teacher.id, lock=True)
     if session.attendance_locked:
         raise HTTPException(status_code=409, detail="Attendance is locked")

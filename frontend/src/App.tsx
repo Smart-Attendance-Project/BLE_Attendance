@@ -44,18 +44,25 @@ export default function App() {
           return <TeacherDashboard onGoSessions={() => setPage("sessions")} />;
       }
     }
-    switch (page) {
-      case "teachers":
-        return <Teachers />;
-      case "admins":
-        return <Admins />;
-      case "subjects":
-        return <Subjects />;
-      case "schedule":
-        return <Schedule />;
-      default:
-        return <AdminDashboard onNavigate={setPage} />;
+    if (user.role === "admin") {
+      switch (page) {
+        case "teachers":
+          return <Teachers />;
+        case "admins":
+          return <Admins />;
+        case "subjects":
+          return <Subjects />;
+        case "schedule":
+          return <Schedule />;
+        default:
+          return <AdminDashboard onNavigate={setPage} />;
+      }
     }
+    return (
+      <div className="rounded-xl border border-border bg-white p-6 text-sm text-red-600">
+        Your account role is not authorized for this portal.
+      </div>
+    );
   }
 
   return (

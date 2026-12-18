@@ -172,30 +172,42 @@ class MainActivity : FlutterFragmentActivity() {
         if (expectedSize != null && expectedSize > 0 && file.length() != expectedSize) {
             return "Downloaded APK size does not match the release"
         }
-        if (!expectedSha256.isNullOrBlank()) {
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read == -1) break
-                    digest.update(buffer, 0, read)
-                }
+        if (expectedSha256.isNullOrBlank()) {
+            return "Downloaded APK checksum is missing"
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                digest.update(buffer, 0, read)
             }
-            val actual = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-            if (!expectedSha256.equals(actual, ignoreCase = true)) {
-                return "Downloaded APK failed its SHA-256 check"
-            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+        if (!expectedSha256.equals(actual, ignoreCase = true)) {
+            return "Downloaded APK failed its SHA-256 check"
         }
         val archive = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 packageManager.getPackageArchiveInfo(
                     file.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0),
+                    PackageManager.PackageInfoFlags.of(
+                        PackageManager.GET_SIGNING_CERTIFICATES.toLong(),
+                    ),
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageArchiveInfo(
+                    file.absolutePath,
+                    PackageManager.GET_SIGNING_CERTIFICATES,
                 )
             } else {
                 @Suppress("DEPRECATION")
-                packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                packageManager.getPackageArchiveInfo(
+                    file.absolutePath,
+                    PackageManager.GET_SIGNATURES,
+                )
             }
         } catch (_: Exception) {
             null
@@ -203,7 +215,58 @@ class MainActivity : FlutterFragmentActivity() {
         if (archive?.packageName != packageName) {
             return "Downloaded APK is not $packageName"
         }
+
+        val installedSigners = getPackageSigningDigests(packageInfo = getInstalledPackageInfoWithSignatures())
+        val archiveSigners = getPackageSigningDigests(packageInfo = archive)
+        if (installedSigners.isEmpty() || archiveSigners.isEmpty() ||
+            installedSigners.intersect(archiveSigners).isEmpty()
+        ) {
+            return "Downloaded APK signing certificate does not match the installed app"
+        }
         return null
+    }
+
+    private fun getInstalledPackageInfoWithSignatures(): android.content.pm.PackageInfo? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(
+                        PackageManager.GET_SIGNING_CERTIFICATES.toLong(),
+                    ),
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.GET_SIGNING_CERTIFICATES,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.GET_SIGNATURES,
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getPackageSigningDigests(
+        packageInfo: android.content.pm.PackageInfo?,
+    ): Set<String> {
+        if (packageInfo == null) return emptySet()
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageInfo.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            packageInfo.signatures
+        } ?: return emptySet()
+        return signatures.map { sig ->
+            val sha = MessageDigest.getInstance("SHA-256")
+            sha.digest(sig.toByteArray()).joinToString("") { "%02x".format(Locale.ROOT, it) }
+        }.toSet()
     }
 
     override fun onPause() {

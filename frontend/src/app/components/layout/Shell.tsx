@@ -85,7 +85,7 @@ export function Shell({
       setSigningOut(false);
     }
   }
-  const nav = role === "teacher" ? teacherNav : adminNav;
+  const nav = role === "admin" ? adminNav : role === "teacher" ? teacherNav : [];
   const allItems: NavItem[] = [...nav, { key: "password", label: "Password", icon: KeyRound }];
 
   return (

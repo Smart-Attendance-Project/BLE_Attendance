@@ -111,11 +111,14 @@ class _OfflineAttendanceDetailsPageState
       if (!mounted) return;
       Navigator.pop(context, true);
     } catch (e) {
+      if (kDebugMode) {
+        debugPrint('[OfflineAttendance] Upload failed: $e');
+      }
       if (!mounted) return;
       showAppNotice(
         context,
         title: 'Upload Failed',
-        message: 'Upload failed: $e',
+        message: 'Could not upload session. Please check your connection and try again.',
         kind: AppNoticeKind.error,
         bottomOffset: 88,
       );

@@ -178,10 +178,12 @@ class LivenessDetector {
   ) async {
     try {
       final interpreter = await Interpreter.fromAsset(assetPath);
-      debugPrint(successLog);
+      if (kDebugMode) debugPrint(successLog);
       return interpreter;
     } catch (e) {
-      debugPrint('[LivenessDetector] $failureSubject: $e ($fallbackNote)');
+      if (kDebugMode) {
+        debugPrint('[LivenessDetector] $failureSubject: $e ($fallbackNote)');
+      }
       return null;
     }
   }
@@ -474,9 +476,11 @@ class LivenessDetector {
           _blinkState = 3;
           _lastStateChange = DateTime.now();
 
-          debugPrint(
-            '[LivenessDetector] ✅ Blink state machine succeeded in $_reopenFrames frames',
-          );
+          if (kDebugMode) {
+            debugPrint(
+              '[LivenessDetector] ✅ Blink state machine succeeded in $_reopenFrames frames',
+            );
+          }
 
           return LivenessStreamFeedback(
             status: LivenessStreamStatus.passed,
@@ -848,13 +852,15 @@ class LivenessDetector {
         }
       }
 
-      debugPrint(
-        '[LivenessDetector] UIDAI passive score='
-        '${uidaiScore.toStringAsFixed(4)} '
-        'area=${areaRatio.toStringAsFixed(1)}% '
-        'silentFace=${nnScores != null ? 'live=${nnLiveScore!.toStringAsFixed(3)}/replay=${nnReplayScore!.toStringAsFixed(3)}' : 'n/a'} '
-        'isLive=$isLive',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '[LivenessDetector] UIDAI passive score='
+          '${uidaiScore.toStringAsFixed(4)} '
+          'area=${areaRatio.toStringAsFixed(1)}% '
+          'silentFace=${nnScores != null ? 'live=${nnLiveScore!.toStringAsFixed(3)}/replay=${nnReplayScore!.toStringAsFixed(3)}' : 'n/a'} '
+          'isLive=$isLive',
+        );
+      }
 
       return LivenessResult(
         isLive: isLive,
@@ -1114,13 +1120,17 @@ class LivenessDetector {
         scores = exps.map((e) => e / expSum).toList();
       }
 
-      debugPrint(
-        '[LivenessDetector] TFLite NN scores: print=${scores[0].toStringAsFixed(4)}, '
-        'live=${scores[1].toStringAsFixed(4)}, replay=${scores[2].toStringAsFixed(4)}',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '[LivenessDetector] TFLite NN scores: print=${scores[0].toStringAsFixed(4)}, '
+          'live=${scores[1].toStringAsFixed(4)}, replay=${scores[2].toStringAsFixed(4)}',
+        );
+      }
       return (scores[0], scores[1], scores[2]);
     } catch (e) {
-      debugPrint('[LivenessDetector] TFLite NN inference error: $e');
+      if (kDebugMode) {
+        debugPrint('[LivenessDetector] TFLite NN inference error: $e');
+      }
       return null;
     }
   }

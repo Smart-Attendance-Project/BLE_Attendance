@@ -27,9 +27,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
+	<false/>
 	<key>UIFileSharingEnabled</key>
-	<true/>
+	<false/>
 
 	<!-- ── Background Modes ── -->
 	<!-- bluetooth-central  : allows BLE scanning when app is backgrounded     -->

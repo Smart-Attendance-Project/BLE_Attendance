@@ -74,7 +74,7 @@ func startSession(r *request) any {
 		if active := r.one("SELECT id, starts_at FROM sessions WHERE teacher_user_id=$1 AND is_active LIMIT 1 FOR UPDATE", teacher); active != nil {
 			activeStart := active["starts_at"].(time.Time)
 			if nowUTC().Sub(activeStart) > 2*time.Hour {
-				r.exec("UPDATE sessions SET is_active=false,ends_at=$2 WHERE id=$1", active["id"], activeStart.Add(2*time.Hour))
+				r.exec("UPDATE sessions SET is_active=false,finalization_open=false,ends_at=$2 WHERE id=$1", active["id"], activeStart.Add(2*time.Hour))
 			} else {
 				fail(409, "A session is already active")
 			}
@@ -82,6 +82,9 @@ func startSession(r *request) any {
 		startsAt := nowUTC()
 		if rawStart := body["starts_at"]; rawStart != nil {
 			startsAt = parseDateTime(textValue(rawStart))
+		}
+		if startsAt.After(nowUTC().Add(5 * time.Minute)) {
+			fail(422, "Session start time cannot be in the future")
 		}
 		id := uuid.NewString()
 		token := make([]byte, 8)
@@ -96,10 +99,13 @@ func startSession(r *request) any {
 func endSession(r *request) any {
 	return r.transaction(func() any {
 		id := r.path["session_id"]
-		requireSession(r, id, r.user["id"], sessionWriteLock)
+		existing := requireSession(r, id, r.user["id"], sessionWriteLock)
 		endsAt := nowUTC()
 		if rawEnd := r.query["ends_at"]; rawEnd != nil {
 			endsAt = parseDateTime(textValue(rawEnd))
+		}
+		if startsAt, ok := existing["starts_at"].(time.Time); ok && endsAt.Before(startsAt) {
+			fail(422, "Session end time cannot precede start time")
 		}
 		r.exec("UPDATE sessions SET is_active=false,finalization_open=false,ends_at=$2 WHERE id=$1", id, endsAt)
 		return sessionOutput(requireSession(r, id, nil, sessionNoLock))
@@ -121,7 +127,7 @@ func activeSession(r *request) any {
 	if row != nil {
 		startsAt := row["starts_at"].(time.Time)
 		if nowUTC().Sub(startsAt) > 2*time.Hour {
-			r.exec("UPDATE sessions SET is_active=false,ends_at=$2 WHERE id=$1 AND is_active", row["id"], startsAt.Add(2*time.Hour))
+			r.exec("UPDATE sessions SET is_active=false,finalization_open=false,ends_at=$2 WHERE id=$1 AND is_active", row["id"], startsAt.Add(2*time.Hour))
 			row = nil
 		}
 	}

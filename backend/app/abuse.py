@@ -22,12 +22,25 @@ from app.models import ApiRateBucket, AuditEvent, User
 
 BODY_LIMITS = {
     "/auth/login": 8 * 1024,
+    "/auth/web/login": 8 * 1024,
+    "/auth/register": 8 * 1024,
+    "/auth/change-password": 4 * 1024,
     "/auth/register-face": 128 * 1024,
     "/auth/re-register-face": 128 * 1024,
     "/detections": 4 * 1024,
     "/detections/batch": 128 * 1024,
     "/attendance/finalize": 4 * 1024,
+    "/teacher/sessions/offline-sync": 512 * 1024,
 }
+
+def _body_limit_for(path: str, method: str) -> int | None:
+    if method != "POST":
+        return None
+    if path in BODY_LIMITS:
+        return BODY_LIMITS[path]
+    if path.startswith("/teacher/sessions/") and path.endswith("/attendance/batch-submit"):
+        return 512 * 1024
+    return None
 
 SENSITIVE_REASON = re.compile(
     r"\b(?:password|secret|token|embedding|authorization)\s*[:=]"
@@ -54,7 +67,7 @@ class SecurityRequestMiddleware:
                 MutableHeaders(scope=message)["X-Request-ID"] = request_id
             await send(message)
 
-        limit = BODY_LIMITS.get(scope["path"]) if scope["method"] == "POST" else None
+        limit = _body_limit_for(scope["path"], scope["method"])
         if limit is None:
             await self.app(scope, receive, send_correlated)
             return

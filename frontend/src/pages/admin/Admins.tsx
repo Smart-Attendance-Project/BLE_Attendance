@@ -9,13 +9,13 @@ export default function Admins() {
   const { user } = useAuth()
   const qc = useQueryClient()
   const { data: admins = [] } = useQuery({ queryKey: ['admins'], queryFn: adminListAdmins })
-  const [form, setForm] = useState({ full_name: '', admin_id: '', password: 'Pass@123', is_super_admin: false })
+  const [form, setForm] = useState({ full_name: '', admin_id: '', password: '', is_super_admin: false })
   const [err, setErr] = useState('')
 
   const mut = useMutation({
     mutationFn: () => adminCreateAdmin(form),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['admins'] }); setForm({ full_name: '', admin_id: '', password: 'Pass@123', is_super_admin: false }); setErr('') },
-    onError: (e: any) => setErr(e.response?.data?.detail || 'Error'),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['admins'] }); setForm({ full_name: '', admin_id: '', password: '', is_super_admin: false }); setErr('') },
+    onError: (e: any) => setErr(typeof e.response?.data?.detail === 'string' ? e.response.data.detail : 'Error'),
   })
 
   return (
@@ -27,14 +27,14 @@ export default function Admins() {
         <div className="flex gap-4 flex-wrap items-end">
           <input placeholder="Full Name" value={form.full_name} onChange={e => setForm(f => ({ ...f, full_name: e.target.value }))} className={`${inp} flex-1 min-w-48`} />
           <input placeholder="Admin ID (e.g. ADMIN002)" value={form.admin_id} onChange={e => setForm(f => ({ ...f, admin_id: e.target.value }))} className={`${inp} w-44`} />
-          <input placeholder="Password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))} className={`${inp} w-40`} />
+          <input type="password" minLength={6} placeholder="Password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))} className={`${inp} w-40`} />
           {user?.is_super_admin && (
             <label className="flex items-center gap-2 text-base text-zinc-700 cursor-pointer font-medium">
               <input type="checkbox" checked={form.is_super_admin} onChange={e => setForm(f => ({ ...f, is_super_admin: e.target.checked }))} className="w-4 h-4" />
               Super Admin
             </label>
           )}
-          <button onClick={() => mut.mutate()} disabled={!form.full_name || !form.admin_id}
+          <button onClick={() => mut.mutate()} disabled={mut.isPending || !form.full_name || !form.admin_id || form.password.length < 6}
             className="bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-white text-base font-bold px-6 py-3 rounded-lg border-2 border-black shadow-[3px_3px_0_0_#000] transition-all">
             Add
           </button>

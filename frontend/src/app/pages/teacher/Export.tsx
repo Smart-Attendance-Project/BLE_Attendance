@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { getMyAssignments, exportAttendance } from "../../../api/endpoints";
+import { sanitizeDownloadFilename } from "../../../utils/security";
 import { Button } from "../../ui/button";
 import { PageHeader, Panel, Field } from "../../components/shared/Primitives";
 
@@ -45,9 +46,9 @@ export function Export() {
       const url = URL.createObjectURL(res.data);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `attendance_${fromDate}_to_${toDate}.xlsx`;
+      a.download = sanitizeDownloadFilename(`attendance_${fromDate}_to_${toDate}.xlsx`);
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
       const status = (error as { response?: { status?: number } }).response?.status;
       setErr(status === 409 ? "Review and lock every session in this date range before exporting." : "Export failed.");

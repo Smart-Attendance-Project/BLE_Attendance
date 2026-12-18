@@ -1,23 +1,24 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { adminListTeachers, adminCreateTeacher } from "../../../api/endpoints";
+import { extractErrorMessage, isValidPassword } from "../../../utils/security";
 import { Button } from "../../ui/button";
 import { PageHeader, Panel, Field, EmptyState } from "../../components/shared/Primitives";
 
 export function Teachers() {
   const qc = useQueryClient();
   const { data: teachers = [] } = useQuery({ queryKey: ["teachers"], queryFn: adminListTeachers });
-  const [form, setForm] = useState({ full_name: "", teacher_id: "", password: "Pass@123" });
+  const [form, setForm] = useState({ full_name: "", teacher_id: "", password: "" });
   const [err, setErr] = useState("");
 
   const mut = useMutation({
     mutationFn: () => adminCreateTeacher(form),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["teachers"] });
-      setForm({ full_name: "", teacher_id: "", password: "Pass@123" });
+      setForm({ full_name: "", teacher_id: "", password: "" });
       setErr("");
     },
-    onError: (e: any) => setErr(e.response?.data?.detail || "Error"),
+    onError: (e: unknown) => setErr(extractErrorMessage(e, "Failed to create teacher")),
   });
 
   return (
@@ -33,10 +34,10 @@ export function Teachers() {
             <input value={form.teacher_id} onChange={(e) => setForm((f) => ({ ...f, teacher_id: e.target.value }))} className="h-11 w-full rounded-xl border border-border bg-white px-4 text-sm outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/15" />
           </Field>
           <Field label="Password">
-            <input value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} className="h-11 w-full rounded-xl border border-border bg-white px-4 text-sm outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/15" />
+            <input type="password" minLength={6} autoComplete="new-password" placeholder="Min 6 characters" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} className="h-11 w-full rounded-xl border border-border bg-white px-4 text-sm outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/15" />
           </Field>
           <div className="flex items-end">
-            <Button onClick={() => mut.mutate()} disabled={!form.full_name || !form.teacher_id} className="h-11 rounded-xl">
+            <Button onClick={() => mut.mutate()} disabled={mut.isPending || !form.full_name.trim() || !form.teacher_id.trim() || !isValidPassword(form.password)} className="h-11 rounded-xl">
               Add
             </Button>
           </div>

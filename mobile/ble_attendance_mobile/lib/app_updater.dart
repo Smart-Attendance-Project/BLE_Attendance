@@ -10,6 +10,40 @@ import 'package:path_provider/path_provider.dart';
 import 'app_notice.dart';
 import 'app_theme.dart';
 
+final RegExp _kSafeApkFilenamePattern = RegExp(r'^[A-Za-z0-9._-]+\.apk$');
+const Set<String> _kTrustedDownloadHosts = {
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+};
+
+/// Validates and returns a bare APK filename safe for joining inside the cache dir.
+String sanitizeApkFilename(String name) {
+  final trimmed = name.trim();
+  if (trimmed.isEmpty ||
+      trimmed.contains('/') ||
+      trimmed.contains(r'\') ||
+      trimmed.contains('..') ||
+      !_kSafeApkFilenamePattern.hasMatch(trimmed)) {
+    throw ArgumentError.value(name, 'name', 'Unsafe APK filename.');
+  }
+  return trimmed;
+}
+
+/// Returns true when [uri] points to a trusted GitHub HTTPS release host
+/// (or loopback HTTP/HTTPS when [allowLoopback] is true for local tests).
+bool isTrustedDownloadUri(Uri uri, {bool allowLoopback = true}) {
+  final host = uri.host.toLowerCase();
+  if (host.isEmpty || uri.userInfo.isNotEmpty) return false;
+  if (allowLoopback &&
+      (host == 'localhost' || host == '127.0.0.1' || host == '::1')) {
+    return uri.scheme == 'http' || uri.scheme == 'https';
+  }
+  if (uri.scheme != 'https') return false;
+  return _kTrustedDownloadHosts.contains(host);
+}
+
 const String kOverrideGitHubRepo = String.fromEnvironment(
   'GITHUB_RELEASES_REPO',
   defaultValue: '',
@@ -324,23 +358,48 @@ Future<bool> transferApkWithResume(
   void Function(double? fraction)? onProgress,
   HttpClient Function()? clientFactory,
   int? fallbackTotalBytes,
+  bool allowLoopback = true,
 }) async {
   final have = await partial.exists() ? await partial.length() : 0;
   final client = (clientFactory ?? HttpClient.new)();
   client.connectionTimeout = const Duration(seconds: 15);
   try {
     if (isCancelled()) return false;
-    final request = await client.getUrl(url);
-    request.followRedirects = true;
-    request.maxRedirects = 8;
-    // Plain bytes only so byte-range resumes align with file offsets on disk.
-    request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    request.headers.set(HttpHeaders.acceptHeader, 'application/octet-stream');
-    if (have > 0) {
-      request.headers.set(HttpHeaders.rangeHeader, 'bytes=$have-');
+    var currentUri = url;
+    HttpClientResponse? response;
+    const maxRedirects = 8;
+
+    for (var hop = 0; hop <= maxRedirects; hop++) {
+      if (!isTrustedDownloadUri(currentUri, allowLoopback: allowLoopback)) {
+        throw Exception('Untrusted update download URL');
+      }
+      final request = await client.getUrl(currentUri);
+      request.followRedirects = false;
+      // Plain bytes only so byte-range resumes align with file offsets on disk.
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      request.headers.set(HttpHeaders.acceptHeader, 'application/octet-stream');
+      if (have > 0) {
+        request.headers.set(HttpHeaders.rangeHeader, 'bytes=$have-');
+      }
+
+      final candidate = await request.close();
+      if (candidate.isRedirect) {
+        await candidate.drain<void>();
+        final location = candidate.headers.value(HttpHeaders.locationHeader);
+        if (location == null || location.trim().isEmpty) {
+          throw Exception('Redirect missing Location header');
+        }
+        currentUri = currentUri.resolve(location.trim());
+        continue;
+      }
+      response = candidate;
+      break;
     }
 
-    final response = await request.close();
+    if (response == null) {
+      throw Exception('Too many redirects while downloading update');
+    }
+
     if (response.statusCode == 416) {
       await response.drain<void>();
       final contentRange = response.headers.value(
@@ -584,11 +643,28 @@ class AppUpdaterService {
     downloadState.value = const UpdateDownloadInProgress(0);
 
     try {
+      final safeFilename = sanitizeApkFilename(update.asset.name);
+      final downloadUri = Uri.tryParse(update.asset.downloadUrl);
+      if (downloadUri == null ||
+          !isTrustedDownloadUri(downloadUri, allowLoopback: false)) {
+        downloadState.value = const UpdateDownloadFailed(
+          'Untrusted update download source.',
+        );
+        return;
+      }
+      final expectedSha256 = update.asset.sha256?.trim() ?? '';
+      if (expectedSha256.isEmpty) {
+        downloadState.value = const UpdateDownloadFailed(
+          'Update integrity checksum is missing.',
+        );
+        return;
+      }
+
       final tempDir = await getTemporaryDirectory();
       final updateDir = Directory('${tempDir.path}/$_kCacheSubdir');
       await updateDir.create(recursive: true);
 
-      final target = File('${updateDir.path}/${update.asset.name}');
+      final target = File('${updateDir.path}/$safeFilename');
       final partial = File('${target.path}$_kPartialSuffix');
 
       await for (final entity in updateDir.list()) {
@@ -603,10 +679,11 @@ class AppUpdaterService {
       while (true) {
         try {
           final completed = await transferApkWithResume(
-            Uri.parse(update.asset.downloadUrl),
+            downloadUri,
             partial,
             isCancelled: () => _downloadCancelled,
             fallbackTotalBytes: update.asset.sizeBytes,
+            allowLoopback: false,
             onProgress: (fraction) {
               if (!_downloadCancelled) {
                 downloadState.value = UpdateDownloadInProgress(fraction);
@@ -622,7 +699,7 @@ class AppUpdaterService {
               .invokeMapMethod<String, dynamic>('verifyApk', {
             'filePath': partial.path,
             'expectedSize': update.asset.sizeBytes,
-            'expectedSha256': update.asset.sha256,
+            'expectedSha256': expectedSha256,
           });
           if (verified?['valid'] != true) {
             if (await partial.exists()) await partial.delete();

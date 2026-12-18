@@ -17,12 +17,26 @@ import (
 )
 
 var requestBodyLimits = map[string]int64{
-	"/auth/login":            8 * 1024,
-	"/auth/register-face":    128 * 1024,
-	"/auth/re-register-face": 128 * 1024,
-	"/detections":            4 * 1024,
-	"/detections/batch":      128 * 1024,
-	"/attendance/finalize":   4 * 1024,
+	"/auth/login":                    8 * 1024,
+	"/auth/web/login":                8 * 1024,
+	"/auth/register":                 8 * 1024,
+	"/auth/change-password":          4 * 1024,
+	"/auth/register-face":            128 * 1024,
+	"/auth/re-register-face":         128 * 1024,
+	"/detections":                    4 * 1024,
+	"/detections/batch":              128 * 1024,
+	"/attendance/finalize":           4 * 1024,
+	"/teacher/sessions/offline-sync": 512 * 1024,
+}
+
+func bodyLimitFor(path string) (int64, bool) {
+	if limit, ok := requestBodyLimits[path]; ok {
+		return limit, true
+	}
+	if strings.HasPrefix(path, "/teacher/sessions/") && strings.HasSuffix(path, "/attendance/batch-submit") {
+		return 512 * 1024, true
+	}
+	return 0, false
 }
 
 var sensitiveReasonPattern = regexp.MustCompile(
@@ -48,7 +62,16 @@ func (s *server) fingerprint(parts ...string) string {
 }
 
 func sourceIP(r *http.Request) string {
-	if r == nil || r.RemoteAddr == "" {
+	if r == nil {
+		return ""
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if net.ParseIP(first) != nil {
+			return first
+		}
+	}
+	if r.RemoteAddr == "" {
 		return ""
 	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {

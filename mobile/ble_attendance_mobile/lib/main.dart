@@ -184,6 +184,12 @@ class _LoginPageState extends State<LoginPage> {
       await _api.setBaseUrl(_serverUrlCtrl.text);
       final identifier = _identifierCtrl.text.trim().toUpperCase();
       if (_isRegister) {
+        if (_nameCtrl.text.trim().isEmpty) {
+          throw Exception('Full name is required.');
+        }
+        if (_passwordCtrl.text.length < 6) {
+          throw Exception('Password must be at least 6 characters.');
+        }
         await _api.register(
           fullName: _nameCtrl.text.trim(),
           identifier: identifier,
@@ -1484,7 +1490,7 @@ class _TeacherPageState extends State<TeacherPage>
   }
 
   String _generateSessionTag() {
-    final rng = Random();
+    final rng = Random.secure();
     String tag;
     do {
       tag = rng.nextInt(1296).toRadixString(36).padLeft(2, '0');
@@ -5734,6 +5740,11 @@ class ApiClient {
 
   Future<void> setBaseUrl(String input) async {
     final normalized = _normalizeBaseUrl(input);
+    final prevOrigin = Uri.tryParse(_baseUrl)?.origin;
+    final nextOrigin = Uri.tryParse(normalized)?.origin;
+    if (prevOrigin != null && nextOrigin != null && prevOrigin != nextOrigin) {
+      await clearSession();
+    }
     _baseUrl = normalized;
     _dio.options.baseUrl = normalized;
     await _storage.write(key: 'api_base_url', value: normalized);
@@ -5760,6 +5771,8 @@ class ApiClient {
     await _storage.delete(key: 'identifier');
     await _storage.delete(key: 'student_division_ids');
     await _storage.delete(key: 'student_enrollments');
+    await _storage.delete(key: 'face_embedding');
+    await _storage.delete(key: 'face_registered');
   }
 
   Future<void> enablePersistentConnection() async {
@@ -5769,8 +5782,16 @@ class ApiClient {
 
   Future<String?> _token() => _storage.read(key: 'token');
 
-  Future<Map<String, dynamic>> _authedGet(String path) async {
+  Future<String> _requireToken() async {
     final token = await _token();
+    if (token == null || token.trim().isEmpty) {
+      throw Exception('Authentication required. Please sign in again.');
+    }
+    return token;
+  }
+
+  Future<Map<String, dynamic>> _authedGet(String path) async {
+    final token = await _requireToken();
     final response = await _dio.get(
       path,
       options: Options(headers: {'Authorization': 'Bearer $token'}),
@@ -5783,7 +5804,7 @@ class ApiClient {
     Map<String, dynamic> data, {
     Map<String, dynamic>? queryParameters,
   }) async {
-    final token = await _token();
+    final token = await _requireToken();
     final response = await _dio.post(
       path,
       data: data,
@@ -5837,7 +5858,7 @@ class ApiClient {
     String sessionId, {
     String? endsAt,
   }) => _authedPost(
-    '/sessions/$sessionId/end',
+    '/sessions/${Uri.encodeComponent(sessionId)}/end',
     {},
     queryParameters: endsAt != null ? {'ends_at': endsAt} : null,
   );
@@ -5846,11 +5867,14 @@ class ApiClient {
       _authedGet('/sessions/active');
 
   Future<Map<String, dynamic>> openFinalization(String sessionId) =>
-      _authedPost('/teacher/sessions/$sessionId/open-finalization', {});
+      _authedPost(
+        '/teacher/sessions/${Uri.encodeComponent(sessionId)}/open-finalization',
+        {},
+      );
 
   // Today's schedule for mobile
   Future<List<Map<String, dynamic>>> getTodaySlots() async {
-    final token = await _token();
+    final token = await _requireToken();
     final response = await _dio.get(
       '/teacher/me/schedule/today/slots',
       options: Options(headers: {'Authorization': 'Bearer $token'}),
@@ -5861,7 +5885,7 @@ class ApiClient {
   }
 
   Future<List<Map<String, dynamic>>> getDivisionStudents(int divisionId) async {
-    final token = await _token();
+    final token = await _requireToken();
     final response = await _dio.get(
       '/teacher/divisions/$divisionId/students',
       options: Options(headers: {'Authorization': 'Bearer $token'}),
@@ -5890,9 +5914,9 @@ class ApiClient {
     String sessionId,
     List<Map<String, dynamic>> decisions,
   ) async {
-    final token = await _token();
+    final token = await _requireToken();
     final response = await _dio.post(
-      '/teacher/sessions/$sessionId/attendance/batch-submit',
+      '/teacher/sessions/${Uri.encodeComponent(sessionId)}/attendance/batch-submit',
       data: decisions,
       options: Options(headers: {'Authorization': 'Bearer $token'}),
     );
@@ -5907,7 +5931,9 @@ class ApiClient {
       });
 
   Future<Map<String, dynamic>> getAttendanceSummary(String sessionId) =>
-      _authedGet('/teacher/sessions/$sessionId/attendance-summary');
+      _authedGet(
+        '/teacher/sessions/${Uri.encodeComponent(sessionId)}/attendance-summary',
+      );
 
   Future<Map<String, dynamic>> changePassword(
     String oldPassword,
@@ -5935,9 +5961,9 @@ class ApiClient {
 
   // Excel download
   Future<List<int>> downloadAttendanceExcel(String sessionId) async {
-    final token = await _token();
+    final token = await _requireToken();
     final response = await _dio.get(
-      '/teacher/sessions/$sessionId/attendance-export',
+      '/teacher/sessions/${Uri.encodeComponent(sessionId)}/attendance-export',
       options: Options(
         headers: {'Authorization': 'Bearer $token'},
         responseType: ResponseType.bytes,
@@ -6081,11 +6107,17 @@ String _friendlyError(Object error) {
 String normalizeBaseUrl(String input, {bool isRelease = kReleaseMode}) {
   final raw = input.trim();
   if (raw.isEmpty) throw Exception('Server URL is required.');
+  if (raw.contains(RegExp(r'\s'))) {
+    throw Exception('Enter a valid server URL.');
+  }
   final withScheme = raw.startsWith('http://') || raw.startsWith('https://')
       ? raw
       : 'https://$raw';
   final uri = Uri.tryParse(withScheme);
-  if (uri == null || uri.host.isEmpty) {
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
     throw Exception('Enter a valid server URL.');
   }
   if (isRelease && withScheme.startsWith('http://')) {

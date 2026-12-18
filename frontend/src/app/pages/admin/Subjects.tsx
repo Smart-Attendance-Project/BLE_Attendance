@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listSubjects, createSubject } from "../../../api/endpoints";
+import { extractErrorMessage } from "../../../utils/security";
 import { Button } from "../../ui/button";
 import { PageHeader, Panel, Field, EmptyState } from "../../components/shared/Primitives";
 import { StatusChip } from "../../components/shared/StatusChip";
@@ -18,7 +19,7 @@ export function Subjects() {
       setForm({ code: "", name: "", subject_type: "lecture" });
       setErr("");
     },
-    onError: (e: any) => setErr(e.response?.data?.detail || "Error"),
+    onError: (e: unknown) => setErr(extractErrorMessage(e, "Failed to add subject")),
   });
 
   return (

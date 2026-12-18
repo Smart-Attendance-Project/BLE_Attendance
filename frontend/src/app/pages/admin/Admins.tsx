@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { adminListAdmins, adminCreateAdmin } from "../../../api/endpoints";
 import { useAuth } from "../../../components/AuthContext";
+import { extractErrorMessage, isValidPassword } from "../../../utils/security";
 import { Button } from "../../ui/button";
 import { PageHeader, Panel, Field, EmptyState } from "../../components/shared/Primitives";
 import { StatusChip } from "../../components/shared/StatusChip";
@@ -10,17 +11,17 @@ export function Admins() {
   const { user } = useAuth();
   const qc = useQueryClient();
   const { data: admins = [] } = useQuery({ queryKey: ["admins"], queryFn: adminListAdmins });
-  const [form, setForm] = useState({ full_name: "", admin_id: "", password: "Pass@123", is_super_admin: false });
+  const [form, setForm] = useState({ full_name: "", admin_id: "", password: "", is_super_admin: false });
   const [err, setErr] = useState("");
 
   const mut = useMutation({
     mutationFn: () => adminCreateAdmin(form),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admins"] });
-      setForm({ full_name: "", admin_id: "", password: "Pass@123", is_super_admin: false });
+      setForm({ full_name: "", admin_id: "", password: "", is_super_admin: false });
       setErr("");
     },
-    onError: (e: any) => setErr(e.response?.data?.detail || "Error"),
+    onError: (e: unknown) => setErr(extractErrorMessage(e, "Failed to create admin")),
   });
 
   return (
@@ -36,7 +37,7 @@ export function Admins() {
             <input value={form.admin_id} onChange={(e) => setForm((f) => ({ ...f, admin_id: e.target.value }))} className="h-11 w-full rounded-xl border border-border bg-white px-4 text-sm outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/15" />
           </Field>
           <Field label="Password">
-            <input value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} className="h-11 w-full rounded-xl border border-border bg-white px-4 text-sm outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/15" />
+            <input type="password" minLength={6} autoComplete="new-password" placeholder="Min 6 characters" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} className="h-11 w-full rounded-xl border border-border bg-white px-4 text-sm outline-none transition focus:border-primary focus:ring-4 focus:ring-primary/15" />
           </Field>
           <div className="flex items-end gap-3">
             {user?.is_super_admin ? (
@@ -47,7 +48,7 @@ export function Admins() {
             ) : (
               <StatusChip tone="neutral">Admin can create only standard admins</StatusChip>
             )}
-            <Button onClick={() => mut.mutate()} disabled={!form.full_name || !form.admin_id} className="h-11 rounded-xl">
+            <Button onClick={() => mut.mutate()} disabled={mut.isPending || !form.full_name.trim() || !form.admin_id.trim() || !isValidPassword(form.password)} className="h-11 rounded-xl">
               Add
             </Button>
           </div>

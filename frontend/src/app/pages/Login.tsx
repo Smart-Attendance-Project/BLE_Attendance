@@ -26,9 +26,8 @@ export function Login() {
           setServerChecking(false);
         }
       })
-      .catch((err) => {
+      .catch(() => {
         if (active) {
-          console.error("Backend health check failed:", err);
           setServerStatus("offline");
           setServerChecking(false);
         }
@@ -46,8 +45,7 @@ export function Login() {
         setServerStatus("online");
         setServerChecking(false);
       })
-      .catch((err) => {
-        console.error("Backend health check retry failed:", err);
+      .catch(() => {
         setServerStatus("offline");
         setServerChecking(false);
       });
@@ -161,9 +159,9 @@ export function Login() {
                   </Button>
 
                   <div className="text-center">
-                    <a href="#" className="text-xs text-muted-foreground hover:text-primary transition-colors">
-                      Forgot password?
-                    </a>
+                    <p className="text-xs text-muted-foreground">
+                      Contact an administrator if you need a password reset.
+                    </p>
                   </div>
                 </form>
               )}

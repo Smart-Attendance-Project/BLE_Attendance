@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { changePassword } from "../../api/endpoints";
+import { extractErrorMessage } from "../../utils/security";
 import { Button } from "../ui/button";
 import { PageHeader, Panel, Field } from "../components/shared/Primitives";
 
@@ -24,8 +25,8 @@ export function ChangePassword() {
       setOldPw("");
       setNewPw("");
       setConfirm("");
-    } catch (e: any) {
-      setMsg({ ok: false, text: e?.response?.data?.detail ?? "Failed to change password" });
+    } catch (e: unknown) {
+      setMsg({ ok: false, text: extractErrorMessage(e, "Failed to change password") });
     } finally {
       setLoading(false);
     }

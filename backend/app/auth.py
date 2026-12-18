@@ -16,6 +16,7 @@ from app.models import BrowserSession, User, UserRole
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
 BROWSER_SESSION_SECONDS = 30 * 60
+_DUMMY_PASSWORD_HASH = pwd_context.hash("constant-time-dummy-password")
 
 
 def hash_password(raw_password: str) -> str:
@@ -26,9 +27,9 @@ def verify_password(raw_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(raw_password, hashed_password)
 
 
-def create_access_token(subject: str) -> str:
+def create_access_token(subject: str, token_version: int = 0) -> str:
     expiry = datetime.now(timezone.utc) + timedelta(minutes=settings.jwt_exp_minutes)
-    payload = {"sub": subject, "exp": expiry}
+    payload = {"sub": subject, "ver": token_version, "exp": expiry}
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
@@ -41,7 +42,11 @@ def authenticate_user(db: Session, identifier: str, password: str) -> User | Non
         )
     )
     user = db.scalar(stmt)
-    if user is None or not verify_password(password, user.password_hash):
+    if user is None:
+        # Equalize response timing so missing IDs are harder to enumerate.
+        verify_password(password, _DUMMY_PASSWORD_HASH)
+        return None
+    if not verify_password(password, user.password_hash):
         return None
     return user
 
@@ -122,13 +127,14 @@ def get_current_user(
     try:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
         user_id = payload.get("sub")
-        if user_id is None:
+        token_ver = payload.get("ver", 0)
+        if user_id is None or not isinstance(token_ver, int):
             raise credentials_error
     except JWTError as exc:
         raise credentials_error from exc
 
     user = db.get(User, user_id)
-    if user is None:
+    if user is None or (user.token_version or 0) != token_ver:
         raise credentials_error
     return user
 

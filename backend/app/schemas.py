@@ -64,7 +64,7 @@ class OfflineSessionSyncRequest(BaseModel):
     assignment_id: int
     starts_at: Optional[datetime] = None
     ends_at: Optional[datetime] = None
-    decisions: list[OfflineDecisionIn] = Field(default_factory=list)
+    decisions: list[OfflineDecisionIn] = Field(default_factory=list, max_length=500)
 
 
 class SessionOut(BaseModel):
@@ -90,14 +90,14 @@ class SessionOut(BaseModel):
 
 class DetectionIn(BaseModel):
     session_id: str
-    rssi: int
+    rssi: int = Field(ge=-127, le=0)
     proximity_ok: bool = True
 
 
 class BatchDetectionItem(BaseModel):
     session_id: str
     student_identifier: str
-    rssi: int
+    rssi: int = Field(ge=-127, le=0)
     proximity_ok: bool = True
 
 
@@ -276,24 +276,24 @@ class ScheduleSlotOut(BaseModel):
 # ── Admin: create teacher/admin ───────────────────────────────────────────────
 
 class CreateTeacherIn(BaseModel):
-    full_name: str
-    teacher_id: str
-    password: str = Field(min_length=6)
+    full_name: str = Field(min_length=2, max_length=120)
+    teacher_id: str = Field(min_length=3, max_length=16)
+    password: str = Field(min_length=6, max_length=128)
 
 
 class CreateAdminIn(BaseModel):
-    full_name: str
-    admin_id: str
-    password: str = Field(min_length=6)
+    full_name: str = Field(min_length=2, max_length=120)
+    admin_id: str = Field(min_length=3, max_length=16)
+    password: str = Field(min_length=6, max_length=128)
     is_super_admin: bool = False
 
 
 # ── Student management ────────────────────────────────────────────────────────
 
 class CreateStudentIn(BaseModel):
-    full_name: str
-    student_id: str
-    password: str = Field(default="Pass@123", min_length=6)
+    full_name: str = Field(min_length=2, max_length=120)
+    student_id: str = Field(min_length=4, max_length=16)
+    password: Optional[str] = Field(default=None, min_length=6, max_length=128)
     division_id: Optional[int] = None
     batch_id: Optional[int] = None
 

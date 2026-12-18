@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -94,11 +93,13 @@ class OfflineAttendanceExporter {
     buffer.writeln('    <sessionId>${_escapeXml(sessionId)}</sessionId>');
     buffer.writeln('    <subject>${_escapeXml(subject)}</subject>');
     if (assignmentId != null) {
-      buffer.writeln('    <assignmentId>$assignmentId</assignmentId>');
+      buffer.writeln(
+        '    <assignmentId>${_escapeXml(assignmentId.toString())}</assignmentId>',
+      );
     }
-    buffer.writeln('    <date>$dateStr</date>');
-    buffer.writeln('    <time>$timeStr</time>');
-    buffer.writeln('    <savedAt>$savedAt</savedAt>');
+    buffer.writeln('    <date>${_escapeXml(dateStr)}</date>');
+    buffer.writeln('    <time>${_escapeXml(timeStr)}</time>');
+    buffer.writeln('    <savedAt>${_escapeXml(savedAt)}</savedAt>');
     buffer.writeln('    <totalStudents>${decisions.length}</totalStudents>');
     buffer.writeln('    <presentCount>$presentCount</presentCount>');
     buffer.writeln('    <absentCount>$absentCount</absentCount>');
@@ -120,8 +121,8 @@ class OfflineAttendanceExporter {
       }
       buffer.writeln(
           '      <status>${isPresent ? "Present" : "Absent"}</status>');
-      buffer.writeln('      <hits>$hits</hits>');
-      buffer.writeln('      <totalHits>$total</totalHits>');
+      buffer.writeln('      <hits>${_escapeXml(hits.toString())}</hits>');
+      buffer.writeln('      <totalHits>${_escapeXml(total.toString())}</totalHits>');
       buffer.writeln('      <verified>$verified</verified>');
       buffer.writeln('    </student>');
     }
@@ -130,9 +131,8 @@ class OfflineAttendanceExporter {
     return buffer.toString();
   }
 
-  /// Exports attendance session data to an XML file inside `BLE_Attendance/<date>/`.
-  /// Attempts to run the python export script if Python is installed on the host;
-  /// gracefully falls back to the native Dart generator if Python runtime is unavailable.
+  /// Exports attendance session data to an XML file inside `BLE_Attendance/<date>/`
+  /// using the native sanitized Dart XML generator.
   static Future<File> exportAttendanceXml(
     Map<String, dynamic> session, {
     Directory? customTargetDir,
@@ -153,55 +153,8 @@ class OfflineAttendanceExporter {
         rawSubject.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_');
     final fileName = 'attendance_${safeSubject}_$safeSessionId.xml';
     final targetFile = File('${targetDir.path}/$fileName');
-
-    bool pythonSuccess = false;
-    if (!kIsWeb) {
-      try {
-        final tmpDir = await getTemporaryDirectory();
-        final jsonFile = File(
-            '${tmpDir.path}/temp_attendance_${DateTime.now().millisecondsSinceEpoch}.json');
-        await jsonFile.writeAsString(jsonEncode(session));
-
-        final pythonCmd = Platform.isWindows ? 'python' : 'python3';
-        final scriptCandidates = [
-          'scripts/export_attendance_xml.py',
-          '../scripts/export_attendance_xml.py',
-          '../../scripts/export_attendance_xml.py',
-        ];
-
-        String? scriptPath;
-        for (final candidate in scriptCandidates) {
-          if (File(candidate).existsSync()) {
-            scriptPath = candidate;
-            break;
-          }
-        }
-
-        if (scriptPath != null) {
-          final res = await Process.run(pythonCmd, [
-            scriptPath,
-            '--input',
-            jsonFile.path,
-            '--output',
-            targetFile.path,
-          ]);
-          if (res.exitCode == 0 && targetFile.existsSync()) {
-            pythonSuccess = true;
-          }
-        }
-        try {
-          if (jsonFile.existsSync()) await jsonFile.delete();
-        } catch (_) {}
-      } catch (_) {
-        // Python process execution unavailable on standard mobile devices
-      }
-    }
-
-    if (!pythonSuccess) {
-      final xmlContent = generateXml(session);
-      await targetFile.writeAsString(xmlContent);
-    }
-
+    final xmlContent = generateXml(session);
+    await targetFile.writeAsString(xmlContent);
     return targetFile;
   }
 

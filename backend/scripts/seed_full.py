@@ -2,7 +2,7 @@
 Seed: admin, CE FY teachers (from timetable images), CE Div1+Div2 slots, students 25CE001-25CE142.
 Timetable source: CSPIT CE B.Tech Sem II 2025-26 (pages 2 & 3 of tt.pdf)
 """
-import os, sys
+import os, secrets, sys
 ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -16,7 +16,15 @@ from app.models import (
     Subject, TeacherAssignment, User, UserRole,
 )
 
-DEFAULT_PASS = "Pass@123"
+DEFAULT_PASS = os.getenv("SEED_DEFAULT_PASSWORD") or (
+    "Pass@123" if os.getenv("APP_ENV", "dev").lower() == "dev" else None
+)
+
+
+def _initial_seed_password() -> str:
+    if DEFAULT_PASS:
+        return DEFAULT_PASS
+    return secrets.token_urlsafe(16)
 
 BRANCHES = [
     ("CE", "Computer Engineering"), ("CS", "Computer Science"),
@@ -189,14 +197,14 @@ def main():
         # Super admin
         if not db.scalar(select(User).where(User.admin_id == "ADMIN001")):
             db.add(User(full_name="Super Admin", role=UserRole.admin, admin_id="ADMIN001",
-                        password_hash=hash_password(DEFAULT_PASS), is_super_admin=True))
+                        password_hash=hash_password(_initial_seed_password()), is_super_admin=True))
             print("Created super admin: ADMIN001")
 
         # ── T000: test teacher with 24/7 schedule ──────────────────────────
         t000 = db.scalar(select(User).where(User.teacher_id == "T000"))
         if not t000:
             t000 = User(full_name="Test Teacher", role=UserRole.teacher,
-                        teacher_id="T000", password_hash=hash_password(DEFAULT_PASS))
+                        teacher_id="T000", password_hash=hash_password(_initial_seed_password()))
             db.add(t000)
             db.flush()
             print("Created test teacher: T000")
@@ -210,7 +218,7 @@ def main():
                 teacher_map[short] = existing
             else:
                 user = User(full_name=name, role=UserRole.teacher,
-                            teacher_id=tid, password_hash=hash_password(DEFAULT_PASS))
+                            teacher_id=tid, password_hash=hash_password(_initial_seed_password()))
                 db.add(user)
                 db.flush()
                 teacher_map[short] = user
@@ -274,32 +282,42 @@ def main():
             assign_cache[key] = a
             return a
 
-        # Wipe ALL assignments and slots cleanly before rebuilding
-        for s in db.execute(select(ScheduleSlot)).scalars().all():
-            db.delete(s)
-        db.flush()
-        # Null out sessions.assignment_id so the FK doesn't block deletion
-        from app.models import Session as LectureSession
-        db.execute(text("UPDATE sessions SET assignment_id = NULL"))
-        db.flush()
-        for a in db.execute(select(TeacherAssignment)).scalars().all():
-            db.delete(a)
-        db.flush()
-        assign_cache.clear()
+        # Idempotently seed slots (pass --reset-schedule only when intentionally rebuilding).
+        if "--reset-schedule" in sys.argv:
+            for s in db.execute(select(ScheduleSlot)).scalars().all():
+                db.delete(s)
+            db.flush()
+            db.execute(text("UPDATE sessions SET assignment_id = NULL"))
+            db.flush()
+            for a in db.execute(select(TeacherAssignment)).scalars().all():
+                db.delete(a)
+            db.flush()
+            assign_cache.clear()
+
+        def ensure_slot(a, day: int, ts: str, te: str, room: str) -> None:
+            existing_slot = db.scalar(
+                select(ScheduleSlot).where(
+                    ScheduleSlot.assignment_id == a.id,
+                    ScheduleSlot.semester_id == sem.id,
+                    ScheduleSlot.day_of_week == day,
+                    ScheduleSlot.time_start == ts,
+                )
+            )
+            if not existing_slot:
+                db.add(ScheduleSlot(assignment_id=a.id, semester_id=sem.id,
+                                    day_of_week=day, time_start=ts, time_end=te, room=room))
 
         # Add Div1 slots
         for (short, scode, blbl, day, ts, te, room) in CE_DIV1_SLOTS:
             a = get_assign(short, scode, div1, blbl)
             if a:
-                db.add(ScheduleSlot(assignment_id=a.id, semester_id=sem.id,
-                                    day_of_week=day, time_start=ts, time_end=te, room=room))
+                ensure_slot(a, day, ts, te, room)
 
         # Add Div2 slots
         for (short, scode, blbl, day, ts, te, room) in CE_DIV2_SLOTS:
             a = get_assign(short, scode, div2, blbl)
             if a:
-                db.add(ScheduleSlot(assignment_id=a.id, semester_id=sem.id,
-                                    day_of_week=day, time_start=ts, time_end=te, room=room))
+                ensure_slot(a, day, ts, te, room)
 
         db.flush()
 
@@ -312,11 +330,9 @@ def main():
                                            teacher_user_id=t000.id, subject_id=test_subj.id,
                                            division_id=div1.id, batch_id=None)
             for day in range(7):  # 0=Mon … 6=Sun
-                db.add(ScheduleSlot(assignment_id=test_assign.id, semester_id=sem.id,
-                                    day_of_week=day, time_start="00:00", time_end="23:59",
-                                    room="TEST"))
+                ensure_slot(test_assign, day, "00:00", "23:59", "TEST")
             db.flush()
-            print("T000 24/7 schedule created")
+            print("T000 24/7 schedule ensured")
 
         # Students 25CE001-25CE142
         created_count = 0
@@ -325,7 +341,7 @@ def main():
             if db.scalar(select(User).where(User.student_id == sid)):
                 continue
             student = User(full_name=f"Student {sid}", role=UserRole.student,
-                           student_id=sid, password_hash=hash_password(DEFAULT_PASS))
+                           student_id=sid, password_hash=hash_password(_initial_seed_password()))
             db.add(student)
             db.flush()
             if i <= 71:

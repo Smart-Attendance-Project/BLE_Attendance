@@ -505,22 +505,7 @@ class _FaceRegistrationPageState extends State<FaceRegistrationPage> {
       }
 
       setState(() => _statusText = 'Saving face profile locally…');
-      final embStr = await _storage.read(key: 'face_embedding');
-      List<List<double>> embeddingsList = [];
-      if (embStr != null) {
-        final decoded = jsonDecode(embStr);
-        if (decoded is List) {
-          if (decoded.isNotEmpty && decoded[0] is List) {
-            embeddingsList = decoded
-                .map((item) => List<double>.from(item as List))
-                .toList();
-          } else {
-            embeddingsList = [List<double>.from(decoded)];
-          }
-        }
-      }
-
-      embeddingsList.add(embedding);
+      final embeddingsList = <List<double>>[embedding];
       await _storage.write(
         key: 'face_embedding',
         value: jsonEncode(embeddingsList),

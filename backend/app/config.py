@@ -1,7 +1,7 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -28,6 +28,22 @@ class Settings(BaseSettings):
         env_file=str(Path(__file__).resolve().parents[1] / ".env"),
         env_file_encoding="utf-8",
     )
+
+    @field_validator("jwt_algorithm")
+    @classmethod
+    def validate_jwt_algorithm(cls, value: str) -> str:
+        allowed = {"HS256", "HS384", "HS512"}
+        if value not in allowed:
+            raise ValueError(f"jwt_algorithm must be one of {sorted(allowed)}")
+        return value
+
+    def assert_safe_for_production(self) -> None:
+        if self.app_env != "dev":
+            secret = (self.jwt_secret or "").strip()
+            if not secret or secret == "change-this-in-production" or len(secret) < 32:
+                raise RuntimeError(
+                    "JWT_SECRET must be set to a strong secret (>= 32 chars) outside dev mode"
+                )
 
     @model_validator(mode="after")
     def validate_web_origins(self) -> "Settings":
